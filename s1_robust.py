@@ -9,6 +9,7 @@ shaded uncertainty bands and error bars.
 Usage:
   python s1_robust.py --num-seeds 5 --tasks adding --models leaky scalar multigate --device cpu
   python s1_robust.py --seeds 1 2 3 4 5 --tasks adding --models leaky scalar multigate
+  python s1_robust.py --plot-only --out s1_robust   # re-plot from saved JSON
 """
 
 import argparse, os, sys, json
@@ -146,7 +147,7 @@ def aggregate_and_plot(all_seed_results, seeds, task, model_kind, checkpoints, T
         plt.title(f'Effective LR profile (task={task}, model={model_kind}, iter={it})')
         plt.legend(loc='best', fontsize=8)
         plt.tight_layout()
-        plt.savefig(os.path.join(outdir, f"s1_profile_iter{it}_{model_kind}.png"), dpi=300)
+        plt.savefig(os.path.join(outdir, f"s1_profile_iter{it}_{model_kind}_{task}.png"), dpi=300)
         plt.close()
 
     # --- Slope vs iteration with error bars --- #
@@ -164,24 +165,7 @@ def aggregate_and_plot(all_seed_results, seeds, task, model_kind, checkpoints, T
         plt.grid(True, alpha=0.3)
         plt.legend(loc='best')
         plt.tight_layout()
-        plt.savefig(os.path.join(outdir, f"s1_slope_vs_iter_{model_kind}.png"), dpi=300)
-        plt.close()
-
-    # --- Averaged heatmap --- #
-    if len(agg) >= 2:
-        its = sorted(agg.keys())
-        H_all = np.stack([agg[it]["profiles"].mean(axis=0) for it in its], axis=0)
-
-        plt.figure(figsize=(8, 3 + 0.12 * len(its)))
-        im = plt.imshow(H_all, aspect='auto', origin='lower',
-                        extent=[lags[0], lags[-1], 0, len(its) - 1])
-        plt.colorbar(im, label='Normalized effective LR (averaged)')
-        plt.yticks(np.arange(len(its)), [str(c) for c in its])
-        plt.xlabel('Lag $h$')
-        plt.ylabel('Checkpoint (iteration)')
-        plt.title(f'Effective LR profile heatmap (task={task}, model={model_kind})')
-        plt.tight_layout()
-        plt.savefig(os.path.join(outdir, f"s1_heatmap_{model_kind}.png"), dpi=300)
+        plt.savefig(os.path.join(outdir, f"s1_slope_vs_iter_{model_kind}_{task}.png"), dpi=300)
         plt.close()
 
     # --- Save JSON summary --- #
@@ -190,6 +174,7 @@ def aggregate_and_plot(all_seed_results, seeds, task, model_kind, checkpoints, T
         "model": model_kind,
         "seeds": seeds,
         "n_seeds": n_seeds,
+        "T": T,
         "checkpoints": ckpts,
         "aggregated": {},
         "per_seed": {}
@@ -241,12 +226,14 @@ def main():
     ap.add_argument('--power-iters', type=int, default=5)
     ap.add_argument('--device', type=str, default='cpu')
     ap.add_argument('--out', type=str, default='s1_robust')
+    ap.add_argument('--plot-only', action='store_true',
+                    help='Skip training; reload saved JSON data and re-plot only')
     args = ap.parse_args()
 
     seeds = args.seeds if args.seeds else list(range(1, args.num_seeds + 1))
     checkpoints = sorted(set(int(x) for x in args.checkpoints.split(',')))
 
-    print(f"=== S1 Robust Runner ===")
+    print(f"=== S1 Robust Runner {'(plot-only)' if args.plot_only else ''} ===")
     print(f"Seeds: {seeds}")
     print(f"Tasks: {args.tasks}, Models: {args.models}")
     print(f"Steps: {args.steps}, Checkpoints: {checkpoints}")
@@ -254,27 +241,50 @@ def main():
 
     for task in args.tasks:
         for model_kind in args.models:
-            print(f"[S1] Running task={task}, model={model_kind} "
-                  f"across {len(seeds)} seeds...")
-            all_seed_results = []
-            for seed in seeds:
-                print(f"  seed={seed}...", end=" ", flush=True)
-                res = run_single_seed(
-                    task=task, model_kind=model_kind, seed=seed,
-                    T=args.T, Btrain=args.Btrain, Bprobe=args.Bprobe,
-                    ni=args.ni, nh=args.nh, no=args.no,
-                    alpha=args.alpha, mu=args.mu, steps=args.steps,
-                    checkpoints=checkpoints, trim=args.trim,
-                    power_iters=args.power_iters, device=args.device
-                )
-                all_seed_results.append(res)
-                print("done")
-
             outdir = os.path.join(args.out, task, model_kind)
-            aggregate_and_plot(
-                all_seed_results, seeds, task, model_kind,
-                checkpoints, args.T, outdir
-            )
+
+            if args.plot_only:
+                # --- Load saved JSON and re-plot --- #
+                json_path = os.path.join(outdir, f"s1_robust_summary_{model_kind}.json")
+                if not os.path.exists(json_path):
+                    print(f"[S1] {json_path} not found, skipping {task}/{model_kind}")
+                    continue
+                print(f"[S1] Loading {task}/{model_kind} from {json_path}...")
+                with open(json_path) as f:
+                    summary = json.load(f)
+                seeds_loaded = summary["seeds"]
+                ckpts_loaded = sorted(int(c) for c in summary["checkpoints"])
+                T_loaded = summary.get("T", args.T)
+                # Reconstruct all_seed_results from per_seed data
+                all_seed_results = []
+                for seed in seeds_loaded:
+                    all_seed_results.append(summary["per_seed"][str(seed)])
+                aggregate_and_plot(
+                    all_seed_results, seeds_loaded, task, model_kind,
+                    ckpts_loaded, T_loaded, outdir
+                )
+            else:
+                # --- Full training + probing --- #
+                print(f"[S1] Running task={task}, model={model_kind} "
+                      f"across {len(seeds)} seeds...")
+                all_seed_results = []
+                for seed in seeds:
+                    print(f"  seed={seed}...", end=" ", flush=True)
+                    res = run_single_seed(
+                        task=task, model_kind=model_kind, seed=seed,
+                        T=args.T, Btrain=args.Btrain, Bprobe=args.Bprobe,
+                        ni=args.ni, nh=args.nh, no=args.no,
+                        alpha=args.alpha, mu=args.mu, steps=args.steps,
+                        checkpoints=checkpoints, trim=args.trim,
+                        power_iters=args.power_iters, device=args.device
+                    )
+                    all_seed_results.append(res)
+                    print("done")
+
+                aggregate_and_plot(
+                    all_seed_results, seeds, task, model_kind,
+                    checkpoints, args.T, outdir
+                )
     print("\n=== S1 Robust Runner Complete ===")
 
 

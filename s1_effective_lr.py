@@ -25,7 +25,6 @@ Tasks (select via --task):
 
 Outputs (saved under --out, no timestamps):
   - Per-checkpoint profile plots with overlays
-  - Heatmap of empirical normalized profiles vs lag and checkpoint
   - Slope-vs-iteration plot (s(ℓ))
   - JSON summaries per checkpoint (slope, R^2, trims, etc.)
 """
@@ -449,14 +448,10 @@ def main():
     # Fixed probe batch for consistency over time
     U_probe, Y_probe = make_batch(args.task, args.T, args.Bprobe, args.ni, device, gen_probe)
 
-    # Storage for heatmap rows and slopes
-    profile_rows = []
-    profile_lags = None
+    # Storage for slopes
     slope_records = []
 
     def run_probe_and_plots(ckpt_iter: int):
-        nonlocal profile_lags
-
         # Forward on probe batch
         X, As, Phis, G, AG, yhat = model.forward_full(U_probe)
 
@@ -478,8 +473,6 @@ def main():
 
         # Save per-ckpt plot
         lags = np.arange(1, args.T)
-        if profile_lags is None:
-            profile_lags = lags
 
         plt.figure()
         plt.plot(lags, to_numpy(S_norm), lw=2, label=r'Empirical $\tilde{\mu}_{\mathrm{eff}}(h;\ell)$')
@@ -495,9 +488,6 @@ def main():
         plt.tight_layout()
         fpath = os.path.join(args.out, f"s1_profile_{args.task}_{args.model}_iter{ckpt_iter}.png")
         plt.savefig(fpath, dpi=300); plt.close()
-
-        # Append to heatmap rows (numpy)
-        profile_rows.append(to_numpy(S_norm))
 
         # Save JSON summary
         summary = {
@@ -537,22 +527,7 @@ def main():
         loss.backward()
         optim.step()
 
-    # ------------------------- Aggregate heatmap & slope ------------------- #
-    if len(profile_rows) >= 2:
-        H = np.stack(profile_rows, axis=0)  # (#ckpt, T-1)
-        plt.figure(figsize=(8, 3 + 0.12*len(profile_rows)))
-        im = plt.imshow(H, aspect='auto', origin='lower',
-                        extent=[profile_lags[0], profile_lags[-1], 0, len(profile_rows)-1])
-        plt.colorbar(im, label='Normalized effective LR')
-        plt.yticks(np.arange(len(profile_rows)), [str(c) for c in ckpts])
-        plt.xlabel('Lag $h$')
-        plt.ylabel('Checkpoint (iteration)')
-        plt.title(f'Effective LR profile heatmap (task={args.task}, model={args.model})')
-        plt.tight_layout()
-        fpath_hm = os.path.join(args.out, f"s1_heatmap_{args.task}_{args.model}.png")
-        plt.savefig(fpath_hm, dpi=300); plt.close()
-        print(f"[SAVE] Heatmap -> {fpath_hm}")
-
+    # ------------------------- Aggregate slope plot ------------------------ #
     if len(slope_records) >= 2:
         its = [r["iter"] for r in slope_records]
         ss  = [r["slope"] for r in slope_records]

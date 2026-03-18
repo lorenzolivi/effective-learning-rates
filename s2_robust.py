@@ -9,6 +9,7 @@ error bars.
 Usage:
   python s2_robust.py --num-seeds 5 --tasks adding ar2 movingavg delaysum narma10 --device cpu
   python s2_robust.py --seeds 1 2 3 4 5 --tasks adding
+  python s2_robust.py --plot-only --out s2_robust   # re-plot from saved JSON
 """
 
 import argparse, os, sys, json, math
@@ -328,40 +329,70 @@ def main():
     ap.add_argument('--lr_adam', type=float, default=1e-3)
     ap.add_argument('--lr_sgd', type=float, default=1e-2)
     ap.add_argument('--out', type=str, default='s2_robust')
+    ap.add_argument('--plot-only', action='store_true',
+                    help='Skip training; reload saved JSON data and re-plot only')
     args = ap.parse_args()
 
     seeds = args.seeds if args.seeds else list(range(1, args.num_seeds + 1))
     ckpts = sorted(set(args.checkpoints))
 
-    print(f"=== S2 Robust Runner ===")
+    print(f"=== S2 Robust Runner {'(plot-only)' if args.plot_only else ''} ===")
     print(f"Seeds: {seeds}")
     print(f"Tasks: {args.tasks}")
     print(f"Iters: {args.iters}, Checkpoints: {ckpts}")
     print()
 
     for task in args.tasks:
-        print(f"[S2] Running task={task} across {len(seeds)} seeds...")
-        all_seed_results = []
-        for seed in seeds:
-            print(f"  seed={seed}...", end=" ", flush=True)
-            res = run_single_seed(
-                task=task, seed=seed,
-                T=args.T, B=args.B, Bprobe=args.Bprobe, M=args.M,
-                ni=args.ni, nh=args.nh, no=args.no,
-                iters=args.iters, checkpoints=ckpts,
-                lags=args.lags, pairs_per_lag=args.pairs_per_lag,
-                svd_k=args.svd_k, ai_r=args.ai_r, ce_r=args.ce_r,
-                lr_adam=args.lr_adam, lr_sgd=args.lr_sgd,
-                device_str=args.device
-            )
-            all_seed_results.append(res)
-            print("done")
-
         outdir = os.path.join(args.out, task)
-        aggregate_and_plot(
-            all_seed_results, seeds, task, ckpts,
-            args.lags, args.ai_r, args.ce_r, outdir
-        )
+
+        if args.plot_only:
+            # --- Load saved JSON and re-plot --- #
+            json_path = os.path.join(outdir, f"s2_robust_summary_{task}.json")
+            if not os.path.exists(json_path):
+                print(f"[S2] {json_path} not found, skipping {task}")
+                continue
+            print(f"[S2] Loading {task} from {json_path}...")
+            with open(json_path) as f:
+                summary = json.load(f)
+            seeds_loaded = summary["seeds"]
+            ckpts_loaded = sorted(int(c) for c in summary["checkpoints"])
+            # Reconstruct all_seed_results from per_seed data
+            # per_seed keys are str(seed), values are dicts mapping str(ckpt) -> result
+            all_seed_results = []
+            for seed in seeds_loaded:
+                seed_data = summary["per_seed"][str(seed)]
+                # Convert string checkpoint keys back to int
+                restored = {}
+                for ck_str, val in seed_data.items():
+                    restored[int(ck_str)] = val
+                all_seed_results.append(restored)
+            aggregate_and_plot(
+                all_seed_results, seeds_loaded, task, ckpts_loaded,
+                args.lags, args.ai_r, args.ce_r, outdir
+            )
+        else:
+            # --- Full training + analysis --- #
+            print(f"[S2] Running task={task} across {len(seeds)} seeds...")
+            all_seed_results = []
+            for seed in seeds:
+                print(f"  seed={seed}...", end=" ", flush=True)
+                res = run_single_seed(
+                    task=task, seed=seed,
+                    T=args.T, B=args.B, Bprobe=args.Bprobe, M=args.M,
+                    ni=args.ni, nh=args.nh, no=args.no,
+                    iters=args.iters, checkpoints=ckpts,
+                    lags=args.lags, pairs_per_lag=args.pairs_per_lag,
+                    svd_k=args.svd_k, ai_r=args.ai_r, ce_r=args.ce_r,
+                    lr_adam=args.lr_adam, lr_sgd=args.lr_sgd,
+                    device_str=args.device
+                )
+                all_seed_results.append(res)
+                print("done")
+
+            aggregate_and_plot(
+                all_seed_results, seeds, task, ckpts,
+                args.lags, args.ai_r, args.ce_r, outdir
+            )
 
     print("\n=== S2 Robust Runner Complete ===")
 

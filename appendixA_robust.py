@@ -12,9 +12,10 @@ Includes outlier detection: seeds whose truncation error at ε=1 falls outside
 Usage:
   python appendixA_robust.py --num-seeds 20 --device cpu
   python appendixA_robust.py --seeds 0 1 2 3 4
+  python appendixA_robust.py --plot-only --out appendixA_robust   # re-plot from saved JSON
 """
 
-import argparse, os, sys, csv
+import argparse, os, sys, csv, json
 import numpy as np
 
 # CRITICAL: set float64 BEFORE importing torch or appendixA_check
@@ -192,6 +193,7 @@ def aggregate_and_plot(all_seed_results, seeds, gate_type, eps_list, T, outdir):
     plt.xlabel(r'$\varepsilon$')
     plt.ylabel(r'$C_2(\varepsilon)$')
     plt.title(f'Normalized remainder $C_2(\\varepsilon)$ ({gate_type} gate)')
+    plt.ylim(0, 3)
     plt.legend()
     plt.tight_layout()
     plt.savefig(os.path.join(outdir, f"{prefix}_robust_C2_vs_eps.png"), dpi=300)
@@ -263,6 +265,30 @@ def aggregate_and_plot(all_seed_results, seeds, gate_type, eps_list, T, outdir):
                      f"{np.median(per_seed_medians):.6e}",
                      n_kept, n_seeds_total, excluded_str])
 
+    # --- Save JSON with full per-seed data (for --plot-only reload) --- #
+    json_data = {
+        "gate_type": gate_type,
+        "seeds": seeds,
+        "eps_list": eps_list,
+        "T": T,
+        "n_kept": int(n_kept),
+        "n_total": n_seeds_total,
+        "kept_indices": kept_indices.tolist(),
+        "excluded_indices": excluded_indices.tolist(),
+        "per_seed": []
+    }
+    for r in all_seed_results:
+        json_data["per_seed"].append({
+            "errs": r["errs"].tolist(),
+            "C2": r["C2"].tolist(),
+            "slope": float(r["slope"]) if np.isfinite(r["slope"]) else None,
+            "As_norms": r["As_norms"].tolist(),
+            "Bs_norms": r["Bs_norms"].tolist(),
+            "ratios": r["ratios"].tolist(),
+        })
+    with open(os.path.join(outdir, f"{prefix}_robust_data.json"), "w") as f:
+        json.dump(json_data, f, indent=2)
+
     print(f"  [{gate_type.upper()}] {n_kept}/{n_seeds_total} seeds: "
           f"slope={slopes.mean():.2f}±{slopes.std():.2f} "
           f"(median={np.median(slopes):.2f}, expect ≈2)")
@@ -281,12 +307,14 @@ def main():
                     default='1e-5,3e-5,1e-4,3e-4,1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1')
     ap.add_argument('--fit-first', type=int, default=5)
     ap.add_argument('--out', type=str, default='appendixA_robust')
+    ap.add_argument('--plot-only', action='store_true',
+                    help='Skip simulations; reload saved JSON data and re-plot only')
     args = ap.parse_args()
 
     seeds = args.seeds if args.seeds else list(range(0, args.num_seeds))
     eps_list = [float(x) for x in args.eps.split(",") if x.strip()]
 
-    print(f"=== Appendix A Robust Runner ===")
+    print(f"=== Appendix A Robust Runner {'(plot-only)' if args.plot_only else ''} ===")
     print(f"Seeds: {seeds}")
     print(f"Torch default dtype: {torch.get_default_dtype()}")
     print()
@@ -294,33 +322,60 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     for gate_type in ["scalar", "multi"]:
-        print(f"[AppA] Running {gate_type} gate across {len(seeds)} seeds...")
-        all_seed_results = []
-        for seed in seeds:
-            print(f"  seed={seed}...", end=" ", flush=True)
-            res = run_single_seed(
-                gate_type=gate_type, seed=seed,
-                T=args.T, H=args.hidden, ni=args.input_dim,
-                device_str=args.device, eps_list=eps_list,
-                fit_first=args.fit_first
+        if args.plot_only:
+            # --- Load saved JSON data and re-plot --- #
+            json_path = os.path.join(args.out, f"{gate_type}_robust_data.json")
+            if not os.path.exists(json_path):
+                print(f"[AppA] {json_path} not found, skipping {gate_type}")
+                continue
+            print(f"[AppA] Loading {gate_type} data from {json_path}...")
+            with open(json_path) as f:
+                saved = json.load(f)
+            seeds_loaded = saved["seeds"]
+            eps_loaded = saved["eps_list"]
+            T_loaded = saved["T"]
+            all_seed_results = []
+            for sd in saved["per_seed"]:
+                all_seed_results.append({
+                    "errs": np.array(sd["errs"]),
+                    "C2": np.array(sd["C2"]),
+                    "slope": float(sd["slope"]) if sd["slope"] is not None else np.nan,
+                    "As_norms": np.array(sd["As_norms"]),
+                    "Bs_norms": np.array(sd["Bs_norms"]),
+                    "ratios": np.array(sd["ratios"]),
+                })
+            aggregate_and_plot(
+                all_seed_results, seeds_loaded, gate_type,
+                eps_loaded, T_loaded, args.out
             )
-            all_seed_results.append(res)
-            # Diagnostic: print first 3 error values + slope
-            e3 = res["errs_first3"]
-            print(f"done (slope={res['slope']:.3f}, "
-                  f"err@ε=[1e-5,3e-5,1e-4]=[{e3[0]:.2e},{e3[1]:.2e},{e3[2]:.2e}])")
+        else:
+            # --- Full simulation --- #
+            print(f"[AppA] Running {gate_type} gate across {len(seeds)} seeds...")
+            all_seed_results = []
+            for seed in seeds:
+                print(f"  seed={seed}...", end=" ", flush=True)
+                res = run_single_seed(
+                    gate_type=gate_type, seed=seed,
+                    T=args.T, H=args.hidden, ni=args.input_dim,
+                    device_str=args.device, eps_list=eps_list,
+                    fit_first=args.fit_first
+                )
+                all_seed_results.append(res)
+                e3 = res["errs_first3"]
+                print(f"done (slope={res['slope']:.3f}, "
+                      f"err@ε=[1e-5,3e-5,1e-4]=[{e3[0]:.2e},{e3[1]:.2e},{e3[2]:.2e}])")
 
-        # Cross-check: compute slope from median errors
-        med_errs = np.median(np.stack([r["errs"] for r in all_seed_results]), axis=0)
-        eps_arr = np.array(eps_list)
-        N = min(max(2, args.fit_first), len(eps_list))
-        global_slope = robust_fit_slope(eps_arr[:N], med_errs[:N])
-        print(f"  [DIAGNOSTIC] Slope from median errors (first {N} eps): {global_slope:.3f}")
+            # Cross-check: compute slope from median errors
+            med_errs = np.median(np.stack([r["errs"] for r in all_seed_results]), axis=0)
+            eps_arr = np.array(eps_list)
+            N = min(max(2, args.fit_first), len(eps_list))
+            global_slope = robust_fit_slope(eps_arr[:N], med_errs[:N])
+            print(f"  [DIAGNOSTIC] Slope from median errors (first {N} eps): {global_slope:.3f}")
 
-        aggregate_and_plot(
-            all_seed_results, seeds, gate_type,
-            eps_list, args.T, args.out
-        )
+            aggregate_and_plot(
+                all_seed_results, seeds, gate_type,
+                eps_list, args.T, args.out
+            )
 
     print("\n=== Appendix A Robust Runner Complete ===")
 

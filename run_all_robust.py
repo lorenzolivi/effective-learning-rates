@@ -14,6 +14,9 @@ Usage:
 
   # Run only specific experiments
   python run_all_robust.py --skip-s1 --skip-appendix --device cpu
+
+  # Re-plot all from saved data (no simulation)
+  python run_all_robust.py --plot-only --device cpu
 """
 
 import argparse, os, sys, time, subprocess
@@ -62,6 +65,10 @@ def main():
     ap.add_argument('--skip-s2', action='store_true')
     ap.add_argument('--skip-appendix', action='store_true')
 
+    # Plot-only mode
+    ap.add_argument('--plot-only', action='store_true',
+                    help='Skip simulations; reload saved JSON data and re-plot only')
+
     args = ap.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -77,9 +84,11 @@ def main():
     print(f"╠{'═'*58}╣")
     print(f"║  Seeds:   {seeds_str:<47}║")
     print(f"║  Device:  {args.device:<47}║")
-    print(f"║  S1:      {'SKIP' if args.skip_s1 else 'RUN':<47}║")
-    print(f"║  S2:      {'SKIP' if args.skip_s2 else 'RUN':<47}║")
-    print(f"║  App A:   {'SKIP' if args.skip_appendix else 'RUN':<47}║")
+    mode_str = "PLOT-ONLY" if args.plot_only else "RUN"
+    print(f"║  Mode:    {mode_str:<47}║")
+    print(f"║  S1:      {'SKIP' if args.skip_s1 else mode_str:<47}║")
+    print(f"║  S2:      {'SKIP' if args.skip_s2 else mode_str:<47}║")
+    print(f"║  App A:   {'SKIP' if args.skip_appendix else mode_str:<47}║")
     print(f"╚{'═'*58}╝")
 
     t_total = time.time()
@@ -97,6 +106,8 @@ def main():
             '--device', args.device,
             '--out', os.path.join(args.out_root, 's1_robust'),
         ]
+        if args.plot_only:
+            cmd.append('--plot-only')
         results['s1'] = run_cmd(cmd, "S1: Effective LR profiles (multi-seed)")
 
     # ---- S2: Joint Anisotropy ---- #
@@ -110,6 +121,8 @@ def main():
             '--device', args.device,
             '--out', os.path.join(args.out_root, 's2_robust'),
         ]
+        if args.plot_only:
+            cmd.append('--plot-only')
         results['s2'] = run_cmd(cmd, "S2: Joint Anisotropy (multi-seed)")
 
     # ---- Appendix A ---- #
@@ -120,6 +133,8 @@ def main():
             '--device', args.device,
             '--out', os.path.join(args.out_root, 'appendixA_robust'),
         ]
+        if args.plot_only:
+            cmd.append('--plot-only')
         results['appendix'] = run_cmd(cmd, "Appendix A: First-order expansion validation (multi-seed)")
 
     elapsed_total = time.time() - t_total
