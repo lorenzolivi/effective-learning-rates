@@ -92,31 +92,38 @@ def run_single_seed(gate_type, seed, T, H, ni, device_str, eps_list, fit_first):
     assert A_list[0].dtype == torch.float64, f"A dtype: {A_list[0].dtype}"
     assert B_list[0].dtype == torch.float64, f"B dtype: {B_list[0].dtype}"
 
-    # Truncation errors
-    errs, F0, L1 = compute_errors(A_list, B_list, eps_list)
+    # Truncation errors (first-order and second-order)
+    errs1, errs2, F0, L1, L2 = compute_errors(A_list, B_list, eps_list)
 
-    # Slope (robust internal computation)
+    # Slope (robust internal computation, from first-order errors)
     eps_arr = np.array(eps_list)
-    errs_arr = np.array(errs)
+    errs1_arr = np.array(errs1)
+    errs2_arr = np.array(errs2)
     N = min(max(2, fit_first), len(eps_list))
-    slope = robust_fit_slope(eps_arr[:N], errs_arr[:N])
+    slope = robust_fit_slope(eps_arr[:N], errs1_arr[:N])
 
     # Per-step norms
     As_norms = [operator_norm(A) for A in A_list]
     Bs_norms = [operator_norm(B) for B in B_list]
     ratios = [b / (a + 1e-12) for a, b in zip(As_norms, Bs_norms)]
 
-    # C2 remainder
-    C2 = errs_arr / (eps_arr ** 2)
+    # C2 from first-order truncation: ||F(eps) - T1|| / eps^2
+    # C3 from second-order truncation: ||F(eps) - T2|| / eps^3
+    norm_F0 = torch.linalg.norm(F0).item()
+    C2 = errs1_arr / (eps_arr ** 2)
+    C3 = errs2_arr / (eps_arr ** 3)
 
     return {
-        "errs": errs_arr,
+        "errs": errs1_arr,
+        "errs2": errs2_arr,
         "C2": C2,
+        "C3": C3,
+        "norm_F0": norm_F0,
         "slope": slope,
         "As_norms": np.array(As_norms),
         "Bs_norms": np.array(Bs_norms),
         "ratios": np.array(ratios),
-        "errs_first3": errs_arr[:3].tolist(),  # for diagnostics
+        "errs_first3": errs1_arr[:3].tolist(),  # for diagnostics
     }
 
 
@@ -158,6 +165,7 @@ def aggregate_and_plot(all_seed_results, seeds, gate_type, eps_list, T, outdir):
     # Stack filtered arrays
     errs_all = np.stack([r["errs"] for r in kept_results])
     C2_all = np.stack([r["C2"] for r in kept_results])
+    C3_all = np.stack([r["C3"] for r in kept_results])
     As_all = np.stack([r["As_norms"] for r in kept_results])
     Bs_all = np.stack([r["Bs_norms"] for r in kept_results])
     Rs_all = np.stack([r["ratios"] for r in kept_results])
@@ -181,22 +189,27 @@ def aggregate_and_plot(all_seed_results, seeds, gate_type, eps_list, T, outdir):
     plt.savefig(os.path.join(outdir, f"{prefix}_robust_error_vs_eps.png"), dpi=300)
     plt.close()
 
-    # --- C2 remainder vs eps (median + IQR) --- #
+    # --- Combined C2/C3 remainder panel (median + IQR) --- #
     med_C2 = np.median(C2_all, axis=0)
     q25_C2 = np.percentile(C2_all, 25, axis=0)
     q75_C2 = np.percentile(C2_all, 75, axis=0)
+    med_C3 = np.median(C3_all, axis=0)
+    q25_C3 = np.percentile(C3_all, 25, axis=0)
+    q75_C3 = np.percentile(C3_all, 75, axis=0)
 
     plt.figure()
-    plt.semilogx(eps_arr, med_C2, marker='o', lw=2, color='C0', label='median')
-    plt.fill_between(eps_arr, q25_C2, q75_C2,
-                     alpha=0.25, color='C0', label='IQR (25–75%)')
+    plt.loglog(eps_arr, med_C2, marker='o', lw=2, color='C0',
+               label=r'$C_2(\varepsilon)$ median')
+    plt.fill_between(eps_arr, q25_C2, q75_C2, alpha=0.18, color='C0')
+    plt.loglog(eps_arr, med_C3, marker='s', lw=2, linestyle='--', color='C1',
+               label=r'$C_3(\varepsilon)$ median')
+    plt.fill_between(eps_arr, q25_C3, q75_C3, alpha=0.12, color='C1')
     plt.xlabel(r'$\varepsilon$')
-    plt.ylabel(r'$C_2(\varepsilon)$')
-    plt.title(f'Normalized remainder $C_2(\\varepsilon)$ ({gate_type} gate)')
-    plt.ylim(0, 3)
+    plt.ylabel('rescaled remainder')
+    plt.title(f'Rescaled remainders $C_2(\\varepsilon)$ and $C_3(\\varepsilon)$ ({gate_type} gate)')
     plt.legend()
     plt.tight_layout()
-    plt.savefig(os.path.join(outdir, f"{prefix}_robust_C2_vs_eps.png"), dpi=300)
+    plt.savefig(os.path.join(outdir, f"{prefix}_robust_C2_C3_vs_eps.png"), dpi=300)
     plt.close()
 
     # --- Per-step norms timeseries (mean ± std bands) --- #
@@ -280,7 +293,10 @@ def aggregate_and_plot(all_seed_results, seeds, gate_type, eps_list, T, outdir):
     for r in all_seed_results:
         json_data["per_seed"].append({
             "errs": r["errs"].tolist(),
+            "errs2": r["errs2"].tolist(),
             "C2": r["C2"].tolist(),
+            "C3": r["C3"].tolist(),
+            "norm_F0": float(r["norm_F0"]),
             "slope": float(r["slope"]) if np.isfinite(r["slope"]) else None,
             "As_norms": r["As_norms"].tolist(),
             "Bs_norms": r["Bs_norms"].tolist(),
@@ -335,10 +351,22 @@ def main():
             eps_loaded = saved["eps_list"]
             T_loaded = saved["T"]
             all_seed_results = []
+            eps_arr_loaded = np.array(eps_loaded)
             for sd in saved["per_seed"]:
+                errs = np.array(sd["errs"])
+                errs2 = np.array(sd["errs2"]) if "errs2" in sd else errs  # backward compat
+                C2 = np.array(sd["C2"])
+                norm_F0 = float(sd.get("norm_F0", 1.0))
+                if "C3" in sd:
+                    C3 = np.array(sd["C3"])
+                else:
+                    C3 = errs2 / (eps_arr_loaded ** 3)
                 all_seed_results.append({
-                    "errs": np.array(sd["errs"]),
-                    "C2": np.array(sd["C2"]),
+                    "errs": errs,
+                    "errs2": errs2,
+                    "C2": C2,
+                    "C3": C3,
+                    "norm_F0": norm_F0,
                     "slope": float(sd["slope"]) if sd["slope"] is not None else np.nan,
                     "As_norms": np.array(sd["As_norms"]),
                     "Bs_norms": np.array(sd["Bs_norms"]),

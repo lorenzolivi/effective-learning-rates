@@ -30,7 +30,7 @@ from s1_effective_lr import (
 
 
 def run_single_seed(task, model_kind, seed, T, Btrain, Bprobe, ni, nh, no,
-                    alpha, mu, steps, checkpoints, trim, power_iters, device):
+                    alpha, mu, steps, checkpoints, trim, device):
     """
     Run one full training + probing cycle for a single seed.
     Returns a dict with per-checkpoint results.
@@ -53,7 +53,7 @@ def run_single_seed(task, model_kind, seed, T, Btrain, Bprobe, ni, nh, no,
     def probe(ckpt_iter):
         X, As, Phis, G, AG, yhat = model.forward_full(U_probe)
         Js = compute_J_blocks(model, X, As, G, AG)
-        S = product_sensitivities(Js, iters=power_iters)
+        S = product_sensitivities(Js)
         GP = gate_product_predictor(
             model, G if model_kind != 'leaky' else None,
             T, Bprobe, dev, alpha=alpha
@@ -223,7 +223,6 @@ def main():
     ap.add_argument('--steps', type=int, default=600)
     ap.add_argument('--checkpoints', type=str, default='0,50,200,400,600')
     ap.add_argument('--trim', type=float, default=0.01)
-    ap.add_argument('--power-iters', type=int, default=5)
     ap.add_argument('--device', type=str, default='cpu')
     ap.add_argument('--out', type=str, default='s1_robust')
     ap.add_argument('--plot-only', action='store_true',
@@ -276,7 +275,7 @@ def main():
                         ni=args.ni, nh=args.nh, no=args.no,
                         alpha=args.alpha, mu=args.mu, steps=args.steps,
                         checkpoints=checkpoints, trim=args.trim,
-                        power_iters=args.power_iters, device=args.device
+                        device=args.device
                     )
                     all_seed_results.append(res)
                     print("done")

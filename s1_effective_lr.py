@@ -167,11 +167,12 @@ class LeakyRNN(nn.Module):
         B, T, _ = u.shape
         nh = self.Wr.out_features
         x = torch.zeros(B, nh, device=u.device)
-        X, As, Phis = [], [], []
+        X = [x]  # prepend x_0 so that X[:,j] = x_j
+        As, Phis = [], []
         for t in range(T):
             x, a, phi, _, _ = self.step(x, u[:, t])
             X.append(x); As.append(a); Phis.append(phi)
-        X = torch.stack(X, 1)
+        X = torch.stack(X, 1)  # (B, T+1, nh)
         y_hat = self.Wo(X[:, -1, :])
         return X, torch.stack(As, 1), torch.stack(Phis, 1), None, None, y_hat
 
@@ -194,11 +195,12 @@ class ScalarGateRNN(LeakyRNN):
         B, T, _ = u.shape
         nh = self.Wr.out_features
         x = torch.zeros(B, nh, device=u.device)
-        X, As, Phis, Gs, AGs = [], [], [], [], []
+        X = [x]  # prepend x_0 so that X[:,j] = x_j
+        As, Phis, Gs, AGs = [], [], [], []
         for t in range(T):
             x, a, phi, g, ag = self.step(x, u[:, t])
             X.append(x); As.append(a); Phis.append(phi); Gs.append(g); AGs.append(ag)
-        X = torch.stack(X, 1)
+        X = torch.stack(X, 1)  # (B, T+1, nh)
         y_hat = self.Wo(X[:, -1, :])
         return X, torch.stack(As, 1), torch.stack(Phis, 1), torch.stack(Gs, 1), torch.stack(AGs, 1), y_hat
 
@@ -221,11 +223,12 @@ class MultiGateRNN(LeakyRNN):
         B, T, _ = u.shape
         nh = self.Wr.out_features
         x = torch.zeros(B, nh, device=u.device)
-        X, As, Phis, Gs, AGs = [], [], [], [], []
+        X = [x]  # prepend x_0 so that X[:,j] = x_j
+        As, Phis, Gs, AGs = [], [], [], []
         for t in range(T):
             x, a, phi, g, ag = self.step(x, u[:, t])
             X.append(x); As.append(a); Phis.append(phi); Gs.append(g); AGs.append(ag)
-        X = torch.stack(X, 1)
+        X = torch.stack(X, 1)  # (B, T+1, nh)
         y_hat = self.Wo(X[:, -1, :])
         return X, torch.stack(As, 1), torch.stack(Phis, 1), torch.stack(Gs, 1), torch.stack(AGs, 1), y_hat
 
@@ -246,8 +249,10 @@ def build_model(kind, ni, nh, no, alpha):
 def compute_J_blocks(model, X, As, G=None, AG=None):
     """
     Build per-time Jacobian blocks J_j = ∂x_j / ∂x_{j-1}, list(T) of (B,nh,nh).
+    X has shape (B, T+1, nh) with X[:,j] = x_j; As has shape (B, T, nh).
     """
-    B, T, nh = X.shape
+    B = X.shape[0]; nh = X.shape[2]
+    T = As.shape[1]  # number of transitions (X has T+1 states)
     I = torch.eye(nh, device=X.device).unsqueeze(0).expand(B, nh, nh)
     Wr = model.Wr.weight  # (nh,nh)
     Js = []
@@ -292,12 +297,15 @@ def compute_J_blocks(model, X, As, G=None, AG=None):
     return Js
 
 
-# ----------------------- Sensitivity (power iteration) -------------------- #
+# --------------------------- Sensitivity norms ---------------------------- #
 
-def product_sensitivities(Js, iters=5):
+def product_sensitivities(Js):
     """
-    Approximate S_{t,k} = ||∏_{j=k+1}^t J_j||_2 via a few power iterations.
+    Compute S_{t,k} = ||∏_{j=k+1}^t J_j||_2 (operator 2-norm = largest singular value).
     Returns S of shape (B,T,T) with zeros for k>t.
+
+    Falls back to torch.linalg.norm(P, ord=2) if svdvals fails on
+    ill-conditioned matrices, and to Frobenius norm as last resort.
     """
     B, nh, _ = Js[0].shape
     T = len(Js)
@@ -307,14 +315,15 @@ def product_sensitivities(Js, iters=5):
             P = torch.eye(nh, device=Js[0].device)
             for j in range(t, 0, -1):  # J_t ... J_1
                 P = torch.matmul(Js[j][b], P)
-                # Power iteration for norm(P)
-                v = torch.randn(nh, device=P.device)
-                v = v / (v.norm() + 1e-12)
-                for _ in range(iters):
-                    v = torch.matmul(P, v)
-                    v = v / (v.norm() + 1e-12)
-                Sv = torch.matmul(P, v)
-                S[b, t, j - 1] = Sv.norm()
+                try:
+                    S[b, t, j - 1] = torch.linalg.svdvals(P)[0]
+                except torch.linalg.LinAlgError:
+                    # SVD failed — try operator 2-norm (uses different algorithm)
+                    try:
+                        S[b, t, j - 1] = torch.linalg.norm(P, ord=2)
+                    except Exception:
+                        # Last resort: Frobenius norm (upper bound on σ_max)
+                        S[b, t, j - 1] = torch.linalg.norm(P, ord='fro')
     return S
 
 
@@ -342,8 +351,8 @@ def gate_product_predictor(model, G, T, B, device, alpha=None):
         for t in range(T):
             prod = torch.ones(B, device=g.device)
             for j in range(t, -1, -1):
-                prod = prod * g[:, j]
-                GP[:, t, j] = prod
+                GP[:, t, j] = prod      # store BEFORE multiplying g_j
+                prod = prod * g[:, j]    # accumulate for next (smaller) j
         return GP
 
     # multi-gate
@@ -353,8 +362,8 @@ def gate_product_predictor(model, G, T, B, device, alpha=None):
     for t in range(T):
         prod = torch.ones(B, nh, device=G.device)
         for j in range(t, -1, -1):
-            prod = prod * G[:, j, :]
-            GP[:, t, j] = prod.mean(dim=-1)  # mean across neurons
+            GP[:, t, j] = prod.mean(dim=-1)  # store BEFORE multiplying g_j
+            prod = prod * G[:, j, :]          # accumulate for next (smaller) j
     return GP
 
 
@@ -423,7 +432,6 @@ def main():
     ap.add_argument('--steps', type=int, default=600)
     ap.add_argument('--checkpoints', type=str, default='0,50,200,400,600')
     ap.add_argument('--trim', type=float, default=0.01, help='quantile trim on predictor for slope fit')
-    ap.add_argument('--power-iters', type=int, default=5)
     ap.add_argument('--seed', type=int, default=1)
     ap.add_argument('--device', type=str, default='cpu')
     ap.add_argument('--out', type=str, required=True)
@@ -457,7 +465,7 @@ def main():
 
         # Js, Sensitivity, Predictor
         Js = compute_J_blocks(model, X, As, G, AG)
-        S = product_sensitivities(Js, iters=args.power_iters)  # (B,T,T)
+        S = product_sensitivities(Js)  # (B,T,T)
         GP = gate_product_predictor(model, G if args.model != 'leaky' else None,
                                     args.T, args.Bprobe, device, alpha=args.alpha)
 

@@ -3,11 +3,14 @@
 run_all_robust.py — Master runner for all robust experiments.
 
 Single entry-point that sequentially runs s1_robust, s2_robust, and
-appendixA_robust with consistent seed lists and paper-matching defaults.
+appendixA_robust with consistent seed lists and convenient CLI defaults.
 
 Usage:
-  # Full paper replication with 5 seeds (default)
+  # Quick multi-seed run with the default 5 seeds
   python run_all_robust.py --device cpu
+
+  # Full paper replication with 20 seeds
+  python run_all_robust.py --num-seeds 20 --device cpu
 
   # Quick verification with 2 seeds and reduced iterations
   python run_all_robust.py --num-seeds 2 --s1-steps 100 --s2-iters 200 --device cpu

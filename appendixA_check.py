@@ -1,9 +1,11 @@
 # appendixA_validation.py
-# Single-sweep validation of the first-order matrix-product expansion.
+# Single-sweep validation of the first- and second-order matrix-product expansion.
 # - One epsilon grid (includes ε=1)
-# - Truncation error vs ε and second-order remainder C2(ε) = ||F - T1|| / ε^2
+# - Truncation error vs ε
+# - Combined remainder panel with C2(ε) = ||F - T1|| / ε^2
+#   and C3(ε) = ||F - T2|| / ε^3
 # - Per-step ||A_j|| (dominant part), ||B_j|| (gate correction), ratio hist + timeseries
-# - Small-ε slope fitted from the first N eps of the same grid
+# - Small-ε slopes (expect ≈2 for first-order, ≈3 for second-order)
 # - All outputs saved in one folder with per-gate filenames.
 
 import argparse, csv, os
@@ -52,6 +54,33 @@ def first_derivative(A_list, B_list):
         S = S + L[i] @ B_list[i] @ R[i+1]
     return S
 
+def second_derivative(A_list, B_list):
+    """Coefficient of eps^2 in the expansion of prod(A_i + eps B_i).
+
+    L2 = sum_{i<j} L[i] @ B_i @ M(i+1..j-1) @ B_j @ R[j+1]
+    where M(i+1..j-1) = A_{i+1} @ ... @ A_{j-1}  (empty product = I when j=i+1).
+    """
+    n = len(A_list); H = A_list[0].shape[0]
+    I = torch.eye(H, device=A_list[0].device)
+    # Reuse prefix/suffix from first_derivative
+    R = [None]*(n+1); L = [None]*(n+1)
+    R[n] = I
+    for k in range(n-1, -1, -1):
+        R[k] = A_list[k] @ R[k+1]
+    L[0] = I
+    for k in range(1, n+1):
+        L[k] = L[k-1] @ A_list[k-1]
+
+    S = torch.zeros_like(I)
+    for i in range(n):
+        LB = L[i] @ B_list[i]          # left prefix through B_i
+        M = I.clone()                   # middle product A_{i+1}...A_{j-1}
+        for j in range(i+1, n):
+            S = S + LB @ M @ B_list[j] @ R[j+1]
+            M = M @ A_list[j]
+    return S
+
+
 def operator_norm(M):
     return torch.linalg.svdvals(M).max().item()
 
@@ -61,6 +90,36 @@ def fit_slope(x, y):
     X = torch.stack([x.log(), torch.ones_like(x)], dim=1)
     beta = torch.linalg.lstsq(X, y.log().unsqueeze(1)).solution.squeeze(1)
     return float(beta[0].item())
+
+def fit_resolved_slope(eps_list, errs, order, fit_points):
+    """Fit a slope on the flattest rescaled-remainder window.
+
+    This is mainly useful for higher-order residuals, where the smallest
+    epsilons can be dominated by roundoff and the largest by finite-epsilon
+    effects. The selected window minimizes the log-variance of
+    errs / eps**order over contiguous windows of length fit_points.
+    """
+    eps = np.asarray(eps_list, dtype=np.float64)
+    errs = np.asarray(errs, dtype=np.float64)
+    n = min(max(2, fit_points), len(eps))
+    scaled = errs / (eps ** order)
+    best = None
+    for start in range(0, len(eps) - n + 1):
+        end = start + n
+        scaled_win = scaled[start:end]
+        errs_win = errs[start:end]
+        if np.any(scaled_win <= 0) or np.any(errs_win <= 0):
+            continue
+        if not np.all(np.isfinite(scaled_win)) or not np.all(np.isfinite(errs_win)):
+            continue
+        score = float(np.std(np.log(scaled_win)))
+        candidate = (score, start)
+        if best is None or candidate < best[:2]:
+            slope = fit_slope(eps[start:end], errs[start:end])
+            best = (score, start, end, slope)
+    if best is None:
+        return fit_slope(eps[:n], errs[:n]), 0, n
+    return best[3], best[1], best[2]
 
 # ------------------------ Minimal gated RNN ------------------------
 
@@ -134,9 +193,11 @@ def build_factors(cell, gate, u, device="cpu", scalar_gate=False):
         g = gate(u[j], h)            # [B,1] or [B,H]
         if scalar_gate and g.size(1) == 1:
             g = g.expand(B, H)
+        h_old = h.clone()             # save state BEFORE update
         h = g * x + (1.0 - g) * h
 
-        a0, x0, g0, h0 = a[0], x[0], g[0], h[0]
+        a0, x0, g0 = a[0], x[0], g[0]
+        h_old_0 = h_old[0]            # use pre-update state for d vector
         D = 1.0 - torch.tanh(a0)**2
         Acore = diag(D) @ cell.Wr.weight
         A_list.append(diag(1.0 - g0) + diag(g0) @ Acore)
@@ -149,7 +210,7 @@ def build_factors(cell, gate, u, device="cpu", scalar_gate=False):
             Dg = g0 * (1.0 - g0)
             Jg = diag(Dg) @ Wrg
 
-        d = x0 - h0
+        d = x0 - h_old_0              # d_{j} = phi(a_j) - h_j (pre-update)
         B_list.append(diag(d) @ Jg)
 
     return A_list, B_list
@@ -168,16 +229,24 @@ def plot_error_vs_eps(prefix, eps_list, errs, outdir):
     path = os.path.join(outdir, f"{prefix}_error_vs_eps.png")
     plt.savefig(path, dpi=300); plt.close()
 
-def plot_C2_vs_eps(prefix, eps_list, errs, outdir):
-    C2 = np.array(errs) / (np.array(eps_list)**2)
+def plot_remainders_vs_eps(prefix, eps_list, errs1, errs2, outdir):
+    """Combined rescaled remainder plot with C2(ε) and C3(ε)."""
+    eps = np.array(eps_list)
+    C2 = np.array(errs1) / (eps**2)
+    C3 = np.array(errs2) / (eps**3)
     plt.figure()
-    plt.semilogx(eps_list, C2, marker='o')
+    plt.loglog(eps, C2, marker='o', lw=2, color='C0',
+               label=r'$C_2(\varepsilon)=\|F-T_1\|/\varepsilon^2$')
+    plt.loglog(eps, C3, marker='s', lw=2, linestyle='--', color='C1',
+               label=r'$C_3(\varepsilon)=\|F-T_2\|/\varepsilon^3$')
     plt.xlabel(r'$\varepsilon$')
-    plt.ylabel(r'$C_2(\varepsilon)$')
-    plt.title(r'Normalized remainder $C_2(\varepsilon)$')
+    plt.ylabel('rescaled remainder')
+    plt.title(r'Rescaled remainders $C_2(\varepsilon)$ and $C_3(\varepsilon)$')
+    plt.legend()
     plt.tight_layout()
-    path = os.path.join(outdir, f"{prefix}_C2_vs_eps.png")
+    path = os.path.join(outdir, f"{prefix}_C2_C3_vs_eps.png")
     plt.savefig(path, dpi=300); plt.close()
+    return C2, C3
 
 def plot_ratio_hist(prefix, Rs, outdir):
     plt.figure()
@@ -225,13 +294,17 @@ def norms_and_ratios(A_list, B_list, csv_path):
 def compute_errors(A_list, B_list, eps_list):
     F0 = product(A_list)
     L1 = first_derivative(A_list, B_list)
-    errs = []
+    L2 = second_derivative(A_list, B_list)
+    errs1 = []   # first-order truncation: ||F(eps) - T1||
+    errs2 = []   # second-order truncation: ||F(eps) - T2||
     for e in eps_list:
         M_eps = [A_list[i] + e*B_list[i] for i in range(len(A_list))]
         F_eps = product(M_eps)
         T1 = F0 + e*L1
-        errs.append(torch.linalg.norm(F_eps - T1).item())
-    return np.array(errs), F0, L1
+        T2 = T1 + (e**2)*L2
+        errs1.append(torch.linalg.norm(F_eps - T1).item())
+        errs2.append(torch.linalg.norm(F_eps - T2).item())
+    return np.array(errs1), np.array(errs2), F0, L1, L2
 
 def run_one(gate_type, T, H, ni, seed, device, eps_list, fit_first, outdir):
     os.makedirs(outdir, exist_ok=True)
@@ -248,49 +321,51 @@ def run_one(gate_type, T, H, ni, seed, device, eps_list, fit_first, outdir):
     prefix = f"{gate_type}"
 
     # One ε sweep (includes ε=1)
-    errs, F0, L1 = compute_errors(A_list, B_list, eps_list)
-    plot_error_vs_eps(prefix, eps_list, errs, outdir)
-    plot_C2_vs_eps(prefix, eps_list, errs, outdir)
+    errs1, errs2, F0, L1, L2 = compute_errors(A_list, B_list, eps_list)
+    norm_F0 = torch.linalg.norm(F0).item()
 
-    # Small-ε slope estimated from first N points of this grid
+    plot_error_vs_eps(prefix, eps_list, errs1, outdir)
+    C2, C3 = plot_remainders_vs_eps(prefix, eps_list, errs1, errs2, outdir)
+
+    # First-order slope is stable on the smallest epsilons.
     N = min(max(2, fit_first), len(eps_list))
-    slope = fit_slope(np.array(eps_list[:N]), np.array(errs[:N]))
+    slope1 = fit_slope(np.array(eps_list[:N]), np.array(errs1[:N]))
+    # Second-order residuals are more sensitive to roundoff, so fit them on the
+    # flattest resolved C3 window instead of blindly using the smallest eps.
+    slope2, slope2_start, slope2_end = fit_resolved_slope(eps_list, errs2, order=3, fit_points=N)
 
     # Per-step norms/ratios
     As, Bs, Rs = norms_and_ratios(A_list, B_list, os.path.join(outdir, f"{prefix}_perstep_norms.csv"))
     plot_ratio_hist(prefix, Rs, outdir)
     plot_norms_timeseries(prefix, As, Bs, Rs, outdir)
 
-    # Second-order remainder at ε=1 (absolute and relative)
-    if any(np.isclose(np.array(eps_list), 1.0)):
-        eidx = int(np.where(np.isclose(np.array(eps_list), 1.0))[0][0])
-        C2_eps1 = errs[eidx]  # divide by 1^2
-        M_eps1 = [A_list[i] + B_list[i] for i in range(len(A_list))]
-        F1 = product(M_eps1)
-        T1_1 = F0 + L1
-        relF = C2_eps1 / (torch.linalg.norm(F1).item() + 1e-12)
-        relT1 = C2_eps1 / (torch.linalg.norm(T1_1).item() + 1e-12)
-    else:
-        C2_eps1 = float('nan'); relF = float('nan'); relT1 = float('nan')
-
     # Summary CSV
     with open(os.path.join(outdir, f"{prefix}_summary.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["metric","value"])
-        w.writerow(["small_eps_slope_from_first_N", f"{slope:.6f}"])
+        w.writerow(["norm_F0", f"{norm_F0:.6e}"])
+        w.writerow(["first_order_slope_from_first_N", f"{slope1:.6f}"])
+        w.writerow(["second_order_slope_from_resolved_window", f"{slope2:.6f}"])
         w.writerow(["fit_first_N", N])
-        w.writerow(["second_order_remainder_at_eps_1_norm", f"{C2_eps1:.6e}"])
-        w.writerow(["second_order_remainder_at_eps_1_over_normF", f"{relF:.6e}"])
-        w.writerow(["second_order_remainder_at_eps_1_over_normT1", f"{relT1:.6e}"])
+        w.writerow(["second_order_fit_eps_min", f"{eps_list[slope2_start]:.6e}"])
+        w.writerow(["second_order_fit_eps_max", f"{eps_list[slope2_end - 1]:.6e}"])
+        w.writerow(["C2_median", f"{np.median(C2):.6e}"])
+        w.writerow(["C2_max", f"{np.max(C2):.6e}"])
+        w.writerow(["C3_median", f"{np.median(C3):.6e}"])
+        w.writerow(["C3_max", f"{np.max(C3):.6e}"])
         w.writerow(["ratio_median", f"{np.median(Rs):.6e}"])
         w.writerow(["ratio_p90", f"{np.percentile(Rs,90):.6e}"])
         w.writerow(["ratio_p99", f"{np.percentile(Rs,99):.6e}"])
         w.writerow(["ratio_max", f"{np.max(Rs):.6e}"])
 
     # Console summary
-    print(f"\n[{gate_type.upper()}] Small-ε slope (first {N} eps): {slope:.2f} (expect ≈ 2)")
-    print(f"[{gate_type.upper()}] Second-order remainder at ε=1: ||F - T1|| = {C2_eps1:.3e}")
-    print(f"[{gate_type.upper()}] Relative: /||F|| = {relF:.3e}, /||T1|| = {relT1:.3e}")
+    print(f"\n[{gate_type.upper()}] ||F(0)|| = {norm_F0:.3e}")
+    print(f"[{gate_type.upper()}] First-order slope (first {N} eps): {slope1:.2f} (expect ≈ 2)")
+    print(f"[{gate_type.upper()}] Second-order slope (resolved eps window "
+          f"{eps_list[slope2_start]:.0e}..{eps_list[slope2_end - 1]:.0e}): "
+          f"{slope2:.2f} (expect ≈ 3)")
+    print(f"[{gate_type.upper()}] C2: median={np.median(C2):.3e}, max={np.max(C2):.3e}")
+    print(f"[{gate_type.upper()}] C3: median={np.median(C3):.3e}, max={np.max(C3):.3e}")
     print(f"[{gate_type.upper()}] Ratios r_j = ||B||/||A|| -> median={np.median(Rs):.3e}, "
           f"p90={np.percentile(Rs,90):.3e}, p99={np.percentile(Rs,99):.3e}, max={np.max(Rs):.3e}")
 
@@ -307,7 +382,9 @@ def main():
         "--eps", type=str,
         default="1e-5,3e-5,1e-4,3e-4,1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1"
     )
-    ap.add_argument("--fit-first", type=int, default=5, help="use first N eps values to fit small-ε slope")
+    ap.add_argument("--fit-first", type=int, default=3,
+                    help="window size for slope fits; first-order uses the smallest N eps, "
+                         "second-order uses the flattest resolved C3 window of length N")
     ap.add_argument("--outdir", type=str, default="appendixA_figs_single_sweep")
     args = ap.parse_args()
 

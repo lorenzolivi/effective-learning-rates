@@ -94,7 +94,7 @@ def run_single_seed(task, seed, T, B, Bprobe, M, ni, nh, no, iters,
                         continue
                     try:
                         _, S, _ = topk_svd(Mprod, k=svd_k)
-                    except torch._C._LinAlgError:
+                    except torch.linalg.LinAlgError:
                         continue
                     AI[h].append(anisotropy_index(S, r=ai_r))
                     CE[h].append(energy_concentration(S, r=ce_r))

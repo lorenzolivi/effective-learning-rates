@@ -216,11 +216,12 @@ class PlainRNN(BaseRNN):
         B, T, _ = u.shape
         nh = self.Wr.out_features
         x = torch.zeros(B, nh, device=u.device, dtype=u.dtype)
-        X, As, Phis = [], [], []
+        X = [x]  # prepend x_0 so that X[:,j] = x_j
+        As, Phis = [], []
         for t in range(T):
             x, a, phi = self.step(x, u[:, t])
             X.append(x); As.append(a); Phis.append(phi)
-        X = torch.stack(X, 1)
+        X = torch.stack(X, 1)  # (B, T+1, nh)
         z = self.Wo(X[:, -1])
         return z, (X, torch.stack(As,1), torch.stack(Phis,1))
 
@@ -240,11 +241,12 @@ class ScalarGateRNN(BaseRNN):
         B, T, _ = u.shape
         nh = self.Wr.out_features
         x = torch.zeros(B, nh, device=u.device, dtype=u.dtype)
-        X, As, Phis, Gs, AGs = [], [], [], [], []
+        X = [x]  # prepend x_0 so that X[:,j] = x_j
+        As, Phis, Gs, AGs = [], [], [], []
         for t in range(T):
             x, a, phi, g, ag = self.step(x, u[:, t])
             X.append(x); As.append(a); Phis.append(phi); Gs.append(g); AGs.append(ag)
-        X = torch.stack(X, 1)
+        X = torch.stack(X, 1)  # (B, T+1, nh)
         z = self.Wo(X[:, -1])
         return z, (X, torch.stack(As,1), torch.stack(Phis,1), torch.stack(Gs,1), torch.stack(AGs,1))
 
@@ -264,11 +266,12 @@ class MultiGateRNN(BaseRNN):
         B, T, _ = u.shape
         nh = self.Wr.out_features
         x = torch.zeros(B, nh, device=u.device, dtype=u.dtype)
-        X, As, Phis, Gs, AGs = [], [], [], [], []
+        X = [x]  # prepend x_0 so that X[:,j] = x_j
+        As, Phis, Gs, AGs = [], [], [], []
         for t in range(T):
             x, a, phi, g, ag = self.step(x, u[:, t])
             X.append(x); As.append(a); Phis.append(phi); Gs.append(g); AGs.append(ag)
-        X = torch.stack(X, 1)
+        X = torch.stack(X, 1)  # (B, T+1, nh)
         z = self.Wo(X[:, -1])
         return z, (X, torch.stack(As,1), torch.stack(Phis,1), torch.stack(Gs,1), torch.stack(AGs,1))
 
@@ -276,7 +279,8 @@ class MultiGateRNN(BaseRNN):
 
 @torch.no_grad()
 def jacobian_blocks_plain(model, X, As):
-    B, T, nh = X.shape
+    B = X.shape[0]; nh = X.shape[2]
+    T = As.shape[1]  # number of transitions (X has T+1 states)
     Wr = model.Wr.weight
     Js = []
     for j in range(1, T+1):
@@ -288,7 +292,8 @@ def jacobian_blocks_plain(model, X, As):
 
 @torch.no_grad()
 def jacobian_blocks_scalar(model, X, As, Gs, AGs):
-    B, T, nh = X.shape
+    B = X.shape[0]; nh = X.shape[2]
+    T = As.shape[1]  # number of transitions (X has T+1 states)
     Wr = model.Wr.weight
     I = torch.eye(nh, device=X.device).unsqueeze(0).expand(B,-1,-1)
     Js = []
@@ -310,7 +315,8 @@ def jacobian_blocks_scalar(model, X, As, Gs, AGs):
 
 @torch.no_grad()
 def jacobian_blocks_multigate(model, X, As, Gs, AGs):
-    B, T, nh = X.shape
+    B = X.shape[0]; nh = X.shape[2]
+    T = As.shape[1]  # number of transitions (X has T+1 states)
     Wr = model.Wr.weight
     Js = []
     for j in range(1, T+1):

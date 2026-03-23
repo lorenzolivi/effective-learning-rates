@@ -28,6 +28,8 @@ anisotropy in parameter updates.
 
 ```
 .
+├── CITATION.cff             # Citation metadata for GitHub / scholarly tools
+├── LICENSE                  # Software license
 ├── s1_effective_lr.py       # Single-seed: effective LR profiles (Section VII-A)
 ├── s2_joint_anisotropy.py   # Single-seed: Jacobian & gradient-covariance anisotropy (Section VII-B)
 ├── appendixA_check.py       # Single-seed: first-order Frechet expansion validation (Appendix B)
@@ -35,6 +37,7 @@ anisotropy in parameter updates.
 ├── s2_robust.py             # Multi-seed wrapper for S2 (aggregation + plotting)
 ├── appendixA_robust.py      # Multi-seed wrapper for Appendix A (aggregation + plotting)
 ├── run_all_robust.py        # Master runner: executes all three experiments
+├── test_regression.py       # Regression tests for Jacobians, indexing, and Appendix A scaling
 ├── requirements.txt
 └── README.md
 ```
@@ -129,6 +132,22 @@ multi-gated architectures.
 
 ---
 
+## Validation
+
+For a quick correctness check of the main analytical pieces:
+
+```bash
+python test_regression.py
+```
+
+This runs regression tests for:
+- analytic vs autograd one-step Jacobians
+- gate-product indexing
+- Appendix A factorization $J_j = A_j + B_j$
+- first- and second-order residual scaling
+
+---
+
 ## Citation
 
 ```bibtex
@@ -142,4 +161,4 @@ multi-gated architectures.
 
 ## License
 
-This code is released for academic and research use. See the paper for details.
+This code is released under the MIT License. See [LICENSE](LICENSE).
