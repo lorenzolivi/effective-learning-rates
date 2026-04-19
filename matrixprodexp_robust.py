@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-appendixA_robust.py — Multi-seed robust wrapper for Appendix A validation.
+matrixprodexp_robust.py — Multi-seed robust wrapper for matrix-product expansion validation.
 
-Runs the appendixA_check.py first-order expansion validation across multiple
+Runs the matrixprodexp_check.py first-order expansion validation across multiple
 random seeds, aggregates results (mean ± std), and produces publication-quality
 plots with shaded uncertainty bands.
 
@@ -10,15 +10,15 @@ Includes outlier detection: seeds whose truncation error at ε=1 falls outside
 1.5×IQR of the distribution are flagged and excluded from aggregation/plotting.
 
 Usage:
-  python appendixA_robust.py --num-seeds 20 --device cpu
-  python appendixA_robust.py --seeds 0 1 2 3 4
-  python appendixA_robust.py --plot-only --out appendixA_robust   # re-plot from saved JSON
+  python matrixprodexp_robust.py --num-seeds 20 --device cpu
+  python matrixprodexp_robust.py --seeds 0 1 2 3 4
+  python matrixprodexp_robust.py --plot-only --out matrixprodexp_robust   # re-plot from saved JSON
 """
 
 import argparse, os, sys, csv, json
 import numpy as np
 
-# CRITICAL: set float64 BEFORE importing torch or appendixA_check
+# CRITICAL: set float64 BEFORE importing torch or matrixprodexp_check
 # to ensure all tensor creation uses float64 from the start.
 import torch
 torch.set_default_dtype(torch.float64)
@@ -27,9 +27,9 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-# ---- Import core functions from original appendixA_check.py ---- #
+# ---- Import core functions from original matrixprodexp_check.py ---- #
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from appendixA_check import (
+from matrixprodexp_check import (
     BaseCell, GateScalar, GateMulti,
     make_signal, build_factors,
     compute_errors, norms_and_ratios,
@@ -312,7 +312,7 @@ def aggregate_and_plot(all_seed_results, seeds, gate_type, eps_list, T, outdir):
 
 def main():
     ap = argparse.ArgumentParser(
-        description="Multi-seed robust runner for Appendix A validation")
+        description="Multi-seed robust runner for matrix-product expansion validation")
     ap.add_argument('--num-seeds', type=int, default=20)
     ap.add_argument('--seeds', type=int, nargs='+', default=None)
     ap.add_argument('--T', type=int, default=100)
@@ -322,7 +322,7 @@ def main():
     ap.add_argument('--eps', type=str,
                     default='1e-5,3e-5,1e-4,3e-4,1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1')
     ap.add_argument('--fit-first', type=int, default=5)
-    ap.add_argument('--out', type=str, default='appendixA_robust')
+    ap.add_argument('--out', type=str, default='matrixprodexp_robust')
     ap.add_argument('--plot-only', action='store_true',
                     help='Skip simulations; reload saved JSON data and re-plot only')
     args = ap.parse_args()
@@ -330,7 +330,7 @@ def main():
     seeds = args.seeds if args.seeds else list(range(0, args.num_seeds))
     eps_list = [float(x) for x in args.eps.split(",") if x.strip()]
 
-    print(f"=== Appendix A Robust Runner {'(plot-only)' if args.plot_only else ''} ===")
+    print(f"=== Matrix-Product Expansion Robust Runner {'(plot-only)' if args.plot_only else ''} ===")
     print(f"Seeds: {seeds}")
     print(f"Torch default dtype: {torch.get_default_dtype()}")
     print()
@@ -342,9 +342,9 @@ def main():
             # --- Load saved JSON data and re-plot --- #
             json_path = os.path.join(args.out, f"{gate_type}_robust_data.json")
             if not os.path.exists(json_path):
-                print(f"[AppA] {json_path} not found, skipping {gate_type}")
+                print(f"[MProd] {json_path} not found, skipping {gate_type}")
                 continue
-            print(f"[AppA] Loading {gate_type} data from {json_path}...")
+            print(f"[MProd] Loading {gate_type} data from {json_path}...")
             with open(json_path) as f:
                 saved = json.load(f)
             seeds_loaded = saved["seeds"]
@@ -378,7 +378,7 @@ def main():
             )
         else:
             # --- Full simulation --- #
-            print(f"[AppA] Running {gate_type} gate across {len(seeds)} seeds...")
+            print(f"[MProd] Running {gate_type} gate across {len(seeds)} seeds...")
             all_seed_results = []
             for seed in seeds:
                 print(f"  seed={seed}...", end=" ", flush=True)
@@ -405,7 +405,7 @@ def main():
                 eps_list, args.T, args.out
             )
 
-    print("\n=== Appendix A Robust Runner Complete ===")
+    print("\n=== Matrix-Product Expansion Robust Runner Complete ===")
 
 
 if __name__ == "__main__":

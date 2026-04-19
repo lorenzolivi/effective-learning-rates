@@ -3,7 +3,7 @@
 run_all_robust.py — Master runner for all robust experiments.
 
 Single entry-point that sequentially runs s1_robust, s2_robust, and
-appendixA_robust with consistent seed lists and convenient CLI defaults.
+matrixprodexp_robust with consistent seed lists and convenient CLI defaults.
 
 Usage:
   # Quick multi-seed run with the default 5 seeds
@@ -16,7 +16,7 @@ Usage:
   python run_all_robust.py --num-seeds 2 --s1-steps 100 --s2-iters 200 --device cpu
 
   # Run only specific experiments
-  python run_all_robust.py --skip-s1 --skip-appendix --device cpu
+  python run_all_robust.py --skip-s1 --skip-matrixprodexp --device cpu
 
   # Re-plot all from saved data (no simulation)
   python run_all_robust.py --plot-only --device cpu
@@ -42,7 +42,7 @@ def main():
     ap = argparse.ArgumentParser(
         description="Master runner for all robust multi-seed experiments")
     ap.add_argument('--num-seeds', type=int, default=5,
-                    help='Number of seeds (generates 1..N for s1/s2, 0..N-1 for appendix)')
+                    help='Number of seeds (generates 1..N for s1/s2, 0..N-1 for matrix-product expansion validation)')
     ap.add_argument('--seeds', type=int, nargs='+', default=None,
                     help='Explicit seed list (overrides --num-seeds)')
     ap.add_argument('--device', type=str, default='cpu')
@@ -59,14 +59,20 @@ def main():
     # S2 overrides
     ap.add_argument('--s2-iters', type=int, default=1200)
     ap.add_argument('--s2-tasks', type=str, nargs='+',
-                    default=['adding', 'ar2', 'movingavg', 'delaysum', 'narma10'])
+                    default=['adding', 'ar2', 'movingavg', 'delaysum'],
+                    help='S2 synthetic tasks for the master runner. psMNIST requires '
+                         'T=784 and an extended lag grid, so run it separately with '
+                         's2_robust.py; NARMA is excluded from reported defaults due '
+                         'to unstable/heavy-tailed targets under the corrected RNG.')
     ap.add_argument('--s2-checkpoints', type=int, nargs='+',
                     default=[0, 400, 800, 1200])
 
     # Skip flags
     ap.add_argument('--skip-s1', action='store_true')
     ap.add_argument('--skip-s2', action='store_true')
-    ap.add_argument('--skip-appendix', action='store_true')
+    ap.add_argument('--skip-matrixprodexp', '--skip-appendix',
+                    dest='skip_matrixprodexp', action='store_true',
+                    help='Skip matrix-product expansion validation (--skip-appendix is kept as a backward-compatible alias)')
 
     # Plot-only mode
     ap.add_argument('--plot-only', action='store_true',
@@ -78,9 +84,8 @@ def main():
     seeds = args.seeds if args.seeds else list(range(1, args.num_seeds + 1))
     seeds_str = ' '.join(str(s) for s in seeds)
 
-    # Seeds for appendix (traditionally start at 0)
-    seeds_app = args.seeds if args.seeds else list(range(0, args.num_seeds))
-    seeds_app_str = ' '.join(str(s) for s in seeds_app)
+    # Seeds for matrix-product expansion validation (traditionally start at 0)
+    seeds_exp = args.seeds if args.seeds else list(range(0, args.num_seeds))
 
     print(f"╔{'═'*58}╗")
     print(f"║  Robust Multi-Seed Experiment Runner                     ║")
@@ -91,7 +96,7 @@ def main():
     print(f"║  Mode:    {mode_str:<47}║")
     print(f"║  S1:      {'SKIP' if args.skip_s1 else mode_str:<47}║")
     print(f"║  S2:      {'SKIP' if args.skip_s2 else mode_str:<47}║")
-    print(f"║  App A:   {'SKIP' if args.skip_appendix else mode_str:<47}║")
+    print(f"║  MProd:   {'SKIP' if args.skip_matrixprodexp else mode_str:<47}║")
     print(f"╚{'═'*58}╝")
 
     t_total = time.time()
@@ -128,17 +133,17 @@ def main():
             cmd.append('--plot-only')
         results['s2'] = run_cmd(cmd, "S2: Joint Anisotropy (multi-seed)")
 
-    # ---- Appendix A ---- #
-    if not args.skip_appendix:
+    # ---- Matrix-product expansion validation ---- #
+    if not args.skip_matrixprodexp:
         cmd = [
-            sys.executable, os.path.join(script_dir, 'appendixA_robust.py'),
-            '--seeds'] + [str(s) for s in seeds_app] + [
+            sys.executable, os.path.join(script_dir, 'matrixprodexp_robust.py'),
+            '--seeds'] + [str(s) for s in seeds_exp] + [
             '--device', args.device,
-            '--out', os.path.join(args.out_root, 'appendixA_robust'),
+            '--out', os.path.join(args.out_root, 'matrixprodexp_robust'),
         ]
         if args.plot_only:
             cmd.append('--plot-only')
-        results['appendix'] = run_cmd(cmd, "Appendix A: First-order expansion validation (multi-seed)")
+        results['matrixprodexp'] = run_cmd(cmd, "Matrix-product expansion validation (multi-seed)")
 
     elapsed_total = time.time() - t_total
 

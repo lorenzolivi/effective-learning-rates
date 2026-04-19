@@ -32,21 +32,23 @@ anisotropy in parameter updates.
 ├── LICENSE                  # Software license
 ├── s1_effective_lr.py       # Single-seed: effective LR profiles (Section VII-A)
 ├── s2_joint_anisotropy.py   # Single-seed: Jacobian & gradient-covariance anisotropy (Section VII-B)
-├── appendixA_check.py       # Single-seed: first-order Frechet expansion validation (Appendix B)
+├── matrixprodexp_check.py   # Single-seed: first-order Frechet matrix-product expansion validation
 ├── s1_robust.py             # Multi-seed wrapper for S1 (aggregation + plotting)
 ├── s2_robust.py             # Multi-seed wrapper for S2 (aggregation + plotting)
-├── appendixA_robust.py      # Multi-seed wrapper for Appendix A (aggregation + plotting)
+├── matrixprodexp_robust.py  # Multi-seed wrapper for matrix-product expansion validation
+├── s2_loss_curves.py        # Diagnostic: per-iter training loss per arch+opt (S2)
+├── s2_loss_curves_plot.py   # Plot learning curves from s2_loss_curves.py
 ├── run_all_robust.py        # Master runner: executes all three experiments
-├── test_regression.py       # Regression tests for Jacobians, indexing, and Appendix A scaling
+├── test_regression.py       # Regression tests for Jacobians, indexing, and expansion scaling
 ├── requirements.txt
 └── README.md
 ```
 
 Each experiment has two scripts:
 
-- **Core script** (`s1_effective_lr.py`, `s2_joint_anisotropy.py`, `appendixA_check.py`):
+- **Core script** (`s1_effective_lr.py`, `s2_joint_anisotropy.py`, `matrixprodexp_check.py`):
   implements the single-seed training, probing, and analysis logic.
-- **Robust wrapper** (`s1_robust.py`, `s2_robust.py`, `appendixA_robust.py`):
+- **Robust wrapper** (`s1_robust.py`, `s2_robust.py`, `matrixprodexp_robust.py`):
   runs the core script across multiple random seeds and produces aggregated
   plots with uncertainty bands (mean +/- std or median + IQR).
 
@@ -59,6 +61,13 @@ pip install -r requirements.txt
 ```
 
 The code requires Python 3.9+ and depends on PyTorch, NumPy, and Matplotlib.
+For the real-world `psmnist` task in S2, `torchvision` is additionally required:
+
+```
+pip install torchvision
+```
+
+MNIST is downloaded once to `~/.cache/mnist` on first use and cached across calls.
 
 ---
 
@@ -89,11 +98,23 @@ python run_all_robust.py --num-seeds 3 --s1-steps 200 --s2-iters 400 --device cp
 # S1: Effective learning rate profiles
 python s1_robust.py --seeds 1 2 3 4 5 --tasks adding --models leaky scalar multigate --device cpu
 
-# S2: Joint anisotropy (all 5 tasks)
-python s2_robust.py --seeds 1 2 3 4 5 --tasks adding ar2 movingavg delaysum narma10 --device cpu
+# S2: Joint anisotropy (4 synthetic tasks)
+python s2_robust.py --seeds 1 2 3 4 5 --tasks adding ar2 movingavg delaysum --device cpu
 
-# Appendix A: First-order expansion validation
-python appendixA_robust.py --seeds 0 1 2 3 4 --device cpu
+# S2: Joint anisotropy on psMNIST (real-world long-range benchmark)
+# Requires --T 784 (canonical psMNIST length) and an extended lag grid;
+# the other hyperparameters match the synthetic-task setup.
+python s2_robust.py --seeds 1 2 3 4 5 --tasks psmnist \
+    --T 784 --lags 1 2 4 8 16 32 64 128 256 512 --device cpu
+
+# Matrix-product expansion validation
+python matrixprodexp_robust.py --seeds 0 1 2 3 4 --device cpu
+
+# S2 learning-curve diagnostic (loss and pre-clip grad norm for each arch+opt)
+python s2_loss_curves.py --out results/s2_loss_curves \
+    --tasks adding ar2 movingavg delaysum psmnist \
+    --seeds 1 2 3 --iters 1200 --device cpu
+python s2_loss_curves_plot.py --in-dir results/s2_loss_curves
 ```
 
 ### Outputs
@@ -103,7 +124,7 @@ Each experiment produces:
 - **JSON summaries** with per-seed and aggregated statistics
 
 Outputs are saved in directories specified by the `--out` flag (defaults:
-`s1_robust/`, `s2_robust/`, `appendixA_robust/`).
+`s1_robust/`, `s2_robust/`, `matrixprodexp_robust/`).
 
 ---
 
@@ -120,11 +141,27 @@ $s(\ell)$ across training.
 ### S2 -- Joint anisotropy analysis
 
 Compares propagation anisotropy (from Jacobian products) with update anisotropy
-(from gradient covariance) across five tasks: adding, AR(2), moving-average,
-delay-sum, and NARMA-10. Three models are trained: plain RNN + Adam,
-scalar-gated RNN + SGD, and multi-gated RNN + SGD.
+(from gradient covariance) across five tasks: four synthetic benchmarks (adding,
+AR(2), moving-average, delay-sum) and one real-world benchmark (permuted
+sequential MNIST, `psmnist`). Three models are trained per task: plain RNN +
+Adam (no gates), scalar-gated RNN + SGD, and multi-gated RNN + SGD, all with
+the same global gradient-norm clipping threshold in the corrected S2 protocol.
+The pairing of architectures with optimizers is deliberate — the goal is not
+to compare performance across architectures but to verify, via the loss
+curves (`s2_loss_curves.py`), that each architecture+optimizer is in fact
+learning, and then to compare propagation and update geometry between them.
 
-### Appendix A -- First-order expansion validation
+The `psmnist` task is used here as a *regression surrogate* of the standard
+classification benchmark: the digit label is normalized to `[0, 1]` and the
+models are trained under MSE, so that a single pipeline handles all five tasks
+uniformly. This is a deliberate choice: the S2 measurements (Jacobian and
+gradient-covariance anisotropy, per-step perturbative ratio) are loss-agnostic
+and characterize transport and update geometry rather than classification
+accuracy, so results remain directly comparable to the synthetic tasks.
+`psmnist` requires `--T 784` exactly and benefits from the extended lag grid
+shown in the command above.
+
+### Matrix-Product Expansion -- First-order validation
 
 Verifies that the truncation error of the first-order Frechet derivative of
 gated Jacobian products scales as $O(\varepsilon^2)$, for both scalar-gated and
@@ -143,7 +180,7 @@ python test_regression.py
 This runs regression tests for:
 - analytic vs autograd one-step Jacobians
 - gate-product indexing
-- Appendix A factorization $J_j = A_j + B_j$
+- matrix-product expansion factorization $J_j = A_j + B_j$
 - first- and second-order residual scaling
 
 ---

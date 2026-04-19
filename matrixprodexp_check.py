@@ -1,4 +1,4 @@
-# appendixA_validation.py
+# matrixprodexp_check.py
 # Single-sweep validation of the first- and second-order matrix-product expansion.
 # - One epsilon grid (includes ε=1)
 # - Truncation error vs ε
@@ -385,7 +385,7 @@ def main():
     ap.add_argument("--fit-first", type=int, default=3,
                     help="window size for slope fits; first-order uses the smallest N eps, "
                          "second-order uses the flattest resolved C3 window of length N")
-    ap.add_argument("--outdir", type=str, default="appendixA_figs_single_sweep")
+    ap.add_argument("--outdir", type=str, default="matrixprodexp_figs_single_sweep")
     args = ap.parse_args()
 
     eps_list = parse_eps(args.eps)

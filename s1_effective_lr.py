@@ -17,6 +17,26 @@ Overlays:
   - Fitted-power:   \tilde{mu}_pred^(fit)(h; ℓ) = [ \bar P(h; ℓ)/\bar P(1; ℓ) ]^{ s(ℓ) },
       where s(ℓ) fits log S ≈ a + s log P on central predictor quantiles.
 
+Relation to the theoretical expansion
+-------------------------------------
+The per-step Jacobian decomposition J_j = A_j + B_j (A_j zeroth-order gated transport,
+B_j gate-induced correction) underpins the perturbative matrix-product expansion used
+in the paper. The *formal* first-order Taylor truncation T_1(epsilon) = F(0) + epsilon * L_1
+and its second-order counterpart T_2(epsilon) = T_1 + epsilon^2 * L_2, together with the
+rescaled-remainder checks C_2(epsilon) and C_3(epsilon), are computed in
+`matrixprodexp_check.py` (matrix-product expansion validation). That is the only place where a truncated
+expansion is explicitly instantiated.
+
+Here, in S1, we compute the *exact* iterated product S_{t,k} = || ∏ J_j ||_2 and the
+*exact* zeroth-order gate-product predictor P_{t,k}. The empirical power-law slope
+s(ℓ) fitted from log S ≈ a + s log P is therefore a reduced-form summary that
+captures, in aggregate, the departure of the true sensitivity from the zeroth-order
+predictor P. Whenever s(ℓ) ≠ 1 this departure is attributable to the full set of
+*perturbative corrections* collected in B_j, not only to the formal first-order term.
+We therefore refer to s(ℓ) as an empirical exponent reflecting aggregate perturbative
+corrections, rather than first-order corrections specifically. See main.tex and
+supplementary.tex for the matching textual convention.
+
 Tasks (select via --task):
   - adding  : classic two-marker adding task (long-range credit).
   - recall  : copy/recall-like: K marked values early, target is their sum at the end.
@@ -250,6 +270,14 @@ def compute_J_blocks(model, X, As, G=None, AG=None):
     """
     Build per-time Jacobian blocks J_j = ∂x_j / ∂x_{j-1}, list(T) of (B,nh,nh).
     X has shape (B, T+1, nh) with X[:,j] = x_j; As has shape (B, T, nh).
+
+    Each J_j is assembled as a *single dense matrix* that already contains the
+    sum J_j = A_j + B_j of the zeroth-order gated-transport block A_j and the
+    gate-induced correction block B_j. No truncation is applied at any point;
+    the subsequent call to `product_sensitivities` then forms the exact
+    iterated product ∏ J_j. The split into A_j vs B_j is purely conceptual
+    here and is used only in the accompanying `matrixprodexp_check.py`
+    validation script.
     """
     B = X.shape[0]; nh = X.shape[2]
     T = As.shape[1]  # number of transitions (X has T+1 states)
@@ -304,6 +332,12 @@ def product_sensitivities(Js):
     Compute S_{t,k} = ||∏_{j=k+1}^t J_j||_2 (operator 2-norm = largest singular value).
     Returns S of shape (B,T,T) with zeros for k>t.
 
+    This is the *exact* iterated product of the full per-step Jacobians; no
+    Taylor truncation or perturbative expansion is applied here. The role of
+    the formal first-/second-order expansions is to justify interpreting the
+    empirical log-log slope s(ℓ), not to replace the exact product computed
+    in this routine.
+
     Falls back to torch.linalg.norm(P, ord=2) if svdvals fails on
     ill-conditioned matrices, and to Frobenius norm as last resort.
     """
@@ -331,10 +365,19 @@ def product_sensitivities(Js):
 
 def gate_product_predictor(model, G, T, B, device, alpha=None):
     """
+    Zeroth-order predictor P_{t,k} built from the gating signals only.
+
     Returns GP of shape (B,T,T):
       - leaky  : GP_{t,k} = α^{t-k}
       - scalar : ∏ scalar g over (k+1..t)
       - multi  : mean over neurons of ∏ g^{(i)} over (k+1..t)
+
+    Interpretation: this quantity approximates what the sensitivity S_{t,k}
+    would look like if all of the B_j correction blocks were zero, i.e. if
+    only the zeroth-order gated-transport term A_j mattered. Any systematic
+    departure of S from P (captured empirically by the slope s(ℓ) in
+    fit_loglog_slope) is therefore attributable to the aggregate effect of
+    the perturbative corrections B_j.
     """
     if isinstance(model, LeakyRNN) and not isinstance(model, (ScalarGateRNN, MultiGateRNN)):
         assert alpha is not None
@@ -393,6 +436,21 @@ def fit_loglog_slope(S, GP, trim=0.01):
     """
     Fit log S = a + s log GP with central trimming on GP.
     Returns slope s, R^2, low/high trims used.
+
+    The slope s(ℓ) is an *empirical power-law exponent* that summarizes how
+    the exact sensitivity S scales with the zeroth-order gate-product
+    predictor P at checkpoint ℓ. A value s(ℓ) = 1 means that P alone
+    (zeroth-order, gate-only) explains S up to a multiplicative constant.
+    A value s(ℓ) ≠ 1 quantifies, in aggregate, the contribution of all
+    perturbative corrections collected in the B_j blocks:
+      - s(ℓ) > 1 : perturbative corrections amplify attenuation.
+      - 0 < s(ℓ) < 1 : perturbative corrections extend the effective memory horizon.
+
+    This slope is *not* a first-order coefficient in any formal Taylor sense;
+    it is a reduced-form empirical exponent that captures the cumulative
+    effect of all non-zeroth-order terms. The formal first-order truncation
+    T_1(epsilon) = F(0) + epsilon * L_1 and its validation (rescaled
+    remainders C_2, C_3) live in `matrixprodexp_check.py`.
     """
     Sv = to_numpy(S.reshape(-1))
     GPv = to_numpy(GP.reshape(-1))
@@ -406,12 +464,51 @@ def fit_loglog_slope(S, GP, trim=0.01):
     Xmat = np.hstack([np.ones_like(x), x])
     beta, *_ = np.linalg.lstsq(Xmat, y, rcond=None)
     slope = float(beta[1, 0])
-    intercept = float(beta[0, 0])
     yhat = Xmat @ beta
     ss_res = float(np.sum((y - yhat) ** 2))
     ss_tot = float(np.sum((y - y.mean()) ** 2))
     r2 = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
     return slope, r2, float(lo), float(hi)
+
+
+def fit_lag_only_baseline(S, GP, trim=0.01):
+    """
+    Lag-only exponential baseline:  log S_{t,k} = c + lambda * h,  h = t - k.
+
+    Serves as a sanity-check comparison against the gate-product predictor.
+    Both regressions are evaluated on the *same* (t,k) support (identical
+    GP-quantile trim) so that the R^2 values are directly comparable.
+
+    Returns (lambda, R^2_lag).
+    """
+    Sv = to_numpy(S.reshape(-1))
+    GPv = to_numpy(GP.reshape(-1))
+    # Build matching lag array (same flattening order as reshape(-1))
+    B, T_dim, _ = S.shape
+    hv = np.zeros_like(Sv)
+    idx = 0
+    for b in range(B):
+        for t in range(T_dim):
+            for k in range(T_dim):
+                hv[idx] = t - k
+                idx += 1
+    valid = np.isfinite(Sv) & np.isfinite(GPv) & (Sv > 0) & (GPv > 0)
+    if valid.sum() < 50:
+        return np.nan, np.nan
+    lo, hi = np.quantile(GPv[valid], [trim, 1 - trim])
+    central = valid & (GPv >= lo) & (GPv <= hi)
+    if central.sum() < 50:
+        return np.nan, np.nan
+    h = hv[central][:, None]
+    y = np.log(Sv[central])[:, None]
+    Xmat = np.hstack([np.ones_like(h), h])
+    beta, *_ = np.linalg.lstsq(Xmat, y, rcond=None)
+    lam = float(beta[1, 0])
+    yhat = Xmat @ beta
+    ss_res = float(np.sum((y - yhat) ** 2))
+    ss_tot = float(np.sum((y - y.mean()) ** 2))
+    r2_lag = 1 - ss_res / ss_tot if ss_tot > 0 else np.nan
+    return lam, r2_lag
 
 
 # --------------------------------- Main ----------------------------------- #
@@ -472,6 +569,9 @@ def main():
         # Fit slope on all (t,k) pairs (with trimming)
         s, r2, lo, hi = fit_loglog_slope(S, GP, trim=args.trim)
 
+        # Lag-only baseline (same support as gate-product fit)
+        lam_lag, r2_lag = fit_lag_only_baseline(S, GP, trim=args.trim)
+
         # Per-lag medians and normalized profiles
         S_med, GP_med = per_lag_median_profile(S, GP)
         eps = 1e-12
@@ -504,6 +604,8 @@ def main():
             "iter": ckpt_iter,
             "slope": None if not np.isfinite(s) else float(s),
             "R2": None if not np.isfinite(r2) else float(r2),
+            "R2_lag_baseline": None if not np.isfinite(r2_lag) else float(r2_lag),
+            "lag_decay_lambda": None if not np.isfinite(lam_lag) else float(lam_lag),
             "predictor_trim_low": None if not np.isfinite(lo) else float(lo),
             "predictor_trim_high": None if not np.isfinite(hi) else float(hi),
             "T": args.T,
@@ -513,10 +615,13 @@ def main():
         with open(os.path.join(args.out, f"s1_summary_{args.task}_{args.model}_iter{ckpt_iter}.json"), "w") as f:
             json.dump(summary, f, indent=2)
 
-        slope_records.append({"iter": ckpt_iter, "slope": float(s) if np.isfinite(s) else np.nan,
-                              "R2": float(r2) if np.isfinite(r2) else np.nan})
+        slope_records.append({"iter": ckpt_iter,
+                              "slope": float(s) if np.isfinite(s) else np.nan,
+                              "R2": float(r2) if np.isfinite(r2) else np.nan,
+                              "R2_lag": float(r2_lag) if np.isfinite(r2_lag) else np.nan})
 
-        print(f"[PROBE] task={args.task} model={args.model} iter={ckpt_iter}  slope={s:.3f}  R2={r2:.3f}  |  plot: {fpath}")
+        print(f"[PROBE] task={args.task} model={args.model} iter={ckpt_iter}  "
+              f"slope={s:.3f}  R2={r2:.3f}  R2_lag={r2_lag:.3f}  |  plot: {fpath}")
 
     # ------------------------- Training loop (SGD) ------------------------- #
     for it in range(args.steps + 1):

@@ -2,11 +2,12 @@
 """
 Regression checks for the Jacobian / sensitivity / gate-product computations.
 
-Four tests:
+Five tests:
   1. Autograd vs analytic one-step Jacobian (scalar-gate and multi-gate models)
   2. Gate-product predictor indexing: GP[t,k] should have exactly (t-k) gate factors
-  3. Appendix A: A_j + B_j matches the exact (autograd) Jacobian at each step
+  3. Matrix-product expansion factors: A_j + B_j matches the exact Jacobian
   4. Second-order expansion: errs1 scales as ε^2, errs2 scales as ε^3
+  5. Lag-only baseline: fit_lag_only_baseline recovers planted exponential decay
 
 Run:
   python test_regression.py
@@ -21,8 +22,9 @@ import numpy as np
 from s1_effective_lr import (
     LeakyRNN, ScalarGateRNN, MultiGateRNN,
     compute_J_blocks, gate_product_predictor, d_tanh,
+    fit_lag_only_baseline,
 )
-from appendixA_check import (
+from matrixprodexp_check import (
     BaseCell, GateScalar, GateMulti, build_factors, make_signal,
     compute_errors, fit_slope,
 )
@@ -163,13 +165,13 @@ def test_gate_product_indexing():
     return passed
 
 
-def test_appendixA_exact_jacobian():
+def test_matrixprodexp_exact_jacobian():
     """
-    Test 3: For appendixA_check.py's build_factors, verify that
+    Test 3: For matrixprodexp_check.py's build_factors, verify that
     A_j + B_j matches the exact (autograd) per-step Jacobian.
     """
     print("=" * 60)
-    print("TEST 3: Appendix A — A_j + B_j vs autograd Jacobian")
+    print("TEST 3: Matrix-product expansion — A_j + B_j vs autograd Jacobian")
     print("=" * 60)
     torch.manual_seed(SEED)
     T, H, ni = 10, 8, 3
@@ -203,7 +205,7 @@ def test_appendixA_exact_jacobian():
                 )[0][0]
                 J_auto[i, :] = grad
 
-            J_approx = A_list[j] + B_list[j]  # first-order: J ≈ A + B
+            J_approx = A_list[j] + B_list[j]  # exact factorization: J = A + B
             err = (J_auto - J_approx).abs().max().item()
             max_err = max(max_err, err)
             h = h_next.detach()
@@ -214,7 +216,7 @@ def test_appendixA_exact_jacobian():
             print(f"    *** FAILED: tolerance {TOL}")
             return False
 
-    print("  All Appendix A checks passed.\n")
+    print("  All matrix-product expansion checks passed.\n")
     return True
 
 
@@ -265,12 +267,66 @@ def test_second_order_scaling():
     return True
 
 
+def test_lag_only_baseline():
+    """
+    Test 5: Verify fit_lag_only_baseline on synthetic data where
+    S_{t,k} = exp(c + lambda * h) exactly (h = t - k).
+
+    Plant lambda = -0.3, c = 1.0, and check that:
+      (a) the recovered lambda is close to the planted value,
+      (b) R^2 ≈ 1.0 (perfect fit on exact exponential data).
+
+    Also verify the same-support property: the function uses the
+    GP-trimmed mask, so we construct a matching GP tensor and confirm
+    the fit still recovers the planted parameters.
+    """
+    print("=" * 60)
+    print("TEST 5: lag-only baseline on planted exponential decay")
+    print("=" * 60)
+
+    lam_true = -0.3
+    c_true = 1.0
+    B, T = 2, 15
+
+    # Build synthetic S where log S = c + lambda * h
+    S = torch.zeros(B, T, T, dtype=torch.float64)
+    for b in range(B):
+        for t in range(T):
+            for k in range(t):
+                h = t - k
+                S[b, t, k] = np.exp(c_true + lam_true * h)
+
+    # Build a GP tensor (positive everywhere for k <= t) so the trim mask
+    # includes all valid pairs.  Use GP = exp(-0.1 * h) as a generic predictor.
+    GP = torch.zeros(B, T, T, dtype=torch.float64)
+    for b in range(B):
+        for t in range(T):
+            for k in range(t + 1):
+                GP[b, t, k] = np.exp(-0.1 * (t - k))
+
+    lam_fit, r2_fit = fit_lag_only_baseline(S, GP, trim=0.01)
+
+    lam_ok = abs(lam_fit - lam_true) < 1e-10
+    r2_ok = abs(r2_fit - 1.0) < 1e-10
+    s_lam = "PASS" if lam_ok else "FAIL"
+    s_r2 = "PASS" if r2_ok else "FAIL"
+    print(f"  lambda_fit = {lam_fit:.10f}, expected {lam_true}  [{s_lam}]")
+    print(f"  R^2_fit    = {r2_fit:.10f}, expected 1.0       [{s_r2}]")
+
+    if not (lam_ok and r2_ok):
+        return False
+
+    print("  Lag-only baseline check passed.\n")
+    return True
+
+
 if __name__ == "__main__":
     results = []
     results.append(test_autograd_vs_analytic())
     results.append(test_gate_product_indexing())
-    results.append(test_appendixA_exact_jacobian())
+    results.append(test_matrixprodexp_exact_jacobian())
     results.append(test_second_order_scaling())
+    results.append(test_lag_only_baseline())
 
     print("=" * 60)
     if all(results):
