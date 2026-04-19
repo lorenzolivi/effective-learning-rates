@@ -2,7 +2,7 @@
 """
 s2_loss_curves.py — Diagnostic: per-iter training loss AND pre-clip gradient L2 norm
 for each architecture+optimizer across the S2 tasks, to verify that all three
-models are in fact learning under the same clipping protocol used in S2.
+models are in fact learning under the same optimizer protocol used in S2.
 
 Re-uses model definitions, batch generators, and the training routine
 (`train_with_opt`) from `s2_joint_anisotropy.py` so the loss and grad-norm
@@ -15,11 +15,10 @@ Architectures / optimizers (paper spec):
   - scalar  RNN  + SGD  (lr=1e-2)        scalar gate
   - multi   RNN  + SGD  (lr=1e-2)        multi-dim gate
 
-All three share the same gradient clipping threshold (--grad-clip, default
-1.0) so that the grad-norm traces are directly comparable across
-architecture+optimizer pairs. The pre-clip grad norm is recorded (i.e.
-what the norm WOULD be without clipping), which is the physically meaningful
-quantity for diagnosing training dynamics.
+The primary S2 protocol uses no gradient clipping (`--grad-clip 0`, the
+default). Passing a positive `--grad-clip` value reproduces the optional
+robustness-control runs. In all cases, the gradient norm recorded here is the
+pre-clip value, i.e. the norm before any optional clipping would rescale it.
 
 Note: the goal is NOT to compare performance across architectures (they use
 different optimizers on purpose), but to check that each architecture+optimizer
@@ -29,9 +28,9 @@ magnitude behavior over training.
 Usage:
   python s2_loss_curves.py --out results/s2_loss_curves \
       --seeds 1 2 3 --tasks adding ar2 movingavg delaysum psmnist \
-      --iters 1200 --grad-clip 1.0 --device cpu
+      --iters 1200 --device cpu
 
-For psmnist, T must be 784.
+For psMNIST, the script uses `--T_psmnist` (default 784) automatically.
 """
 import argparse, os, json, time
 import numpy as np
@@ -129,11 +128,12 @@ def main():
     ap.add_argument('--no', type=int, default=1)
     ap.add_argument('--lr_adam', type=float, default=1e-3)
     ap.add_argument('--lr_sgd', type=float, default=1e-2)
-    ap.add_argument('--grad-clip', type=float, default=1.0,
+    ap.add_argument('--grad-clip', type=float, default=0.0,
                     help='L2 norm for gradient clipping (must match the value '
                          'used in the corresponding s2_robust.py run to make '
-                         'the diagnostic meaningful). Set to 0 or a negative '
-                         'value to disable.')
+                         'the diagnostic meaningful). Default 0 reproduces the '
+                         'primary no-clip protocol; pass 1.0 for the robustness '
+                         'control.')
     ap.add_argument('--log-every', type=int, default=5,
                     help='record scalars every N steps (default: 5)')
     ap.add_argument('--device', default='cpu')

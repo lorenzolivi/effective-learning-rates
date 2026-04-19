@@ -32,11 +32,11 @@ anisotropy in parameter updates.
 ├── LICENSE                  # Software license
 ├── s1_effective_lr.py       # Single-seed: effective LR profiles (Section VII-A)
 ├── s2_joint_anisotropy.py   # Single-seed: Jacobian & gradient-covariance anisotropy (Section VII-B)
-├── matrixprodexp_check.py   # Single-seed: first-order Frechet matrix-product expansion validation
+├── matrixprodexp_check.py   # Single-seed: Frechet matrix-product expansion validation
 ├── s1_robust.py             # Multi-seed wrapper for S1 (aggregation + plotting)
 ├── s2_robust.py             # Multi-seed wrapper for S2 (aggregation + plotting)
 ├── matrixprodexp_robust.py  # Multi-seed wrapper for matrix-product expansion validation
-├── s2_loss_curves.py        # Diagnostic: per-iter training loss per arch+opt (S2)
+├── s2_loss_curves.py        # Diagnostic: training loss and gradient norms (S2)
 ├── s2_loss_curves_plot.py   # Plot learning curves from s2_loss_curves.py
 ├── run_all_robust.py        # Master runner: executes all three experiments
 ├── test_regression.py       # Regression tests for Jacobians, indexing, and expansion scaling
@@ -60,14 +60,9 @@ Each experiment has two scripts:
 pip install -r requirements.txt
 ```
 
-The code requires Python 3.9+ and depends on PyTorch, NumPy, and Matplotlib.
-For the real-world `psmnist` task in S2, `torchvision` is additionally required:
-
-```
-pip install torchvision
-```
-
-MNIST is downloaded once to `~/.cache/mnist` on first use and cached across calls.
+The code requires Python 3.9+ and depends on PyTorch, torchvision, NumPy, and
+Matplotlib. `torchvision` is used only for the psMNIST task. MNIST is
+downloaded once to `~/.cache/mnist` on first use and cached across calls.
 
 ---
 
@@ -76,29 +71,39 @@ MNIST is downloaded once to `~/.cache/mnist` on first use and cached across call
 ### Full replication (20 seeds, as in the paper)
 
 ```bash
-python run_all_robust.py --num-seeds 20 --device cpu
+python run_all_robust.py --num-seeds 20 --s1-tasks adding sinmix --device cpu
+
+python s2_robust.py --seeds $(seq 1 20) --tasks psmnist \
+    --T 784 --lags 1 2 4 8 16 32 64 128 256 512 \
+    --out s2_robust --device cpu
 ```
 
-This runs all three experiments sequentially. On a modern CPU, expect roughly
-4-6 hours for the full 20-seed run. To use a GPU:
+The master runner covers S1, the four synthetic S2 tasks, and the
+matrix-product expansion validation. psMNIST is launched separately because it
+uses the canonical sequence length `T=784` and a longer lag grid than the
+synthetic S2 tasks. On a modern CPU, expect an overnight run for the complete
+20-seed replication. To use a GPU, pass `--device cuda` to both commands.
 
 ```bash
-python run_all_robust.py --num-seeds 20 --device cuda
+python run_all_robust.py --num-seeds 20 --s1-tasks adding sinmix --device cuda
+python s2_robust.py --seeds $(seq 1 20) --tasks psmnist \
+    --T 784 --lags 1 2 4 8 16 32 64 128 256 512 \
+    --out s2_robust --device cuda
 ```
 
 ### Quick verification (fewer seeds)
 
 ```bash
-python run_all_robust.py --num-seeds 3 --s1-steps 200 --s2-iters 400 --device cpu
+python run_all_robust.py --num-seeds 3 --s1-tasks adding sinmix --s1-steps 200 --s2-iters 400 --device cpu
 ```
 
 ### Running individual experiments
 
 ```bash
 # S1: Effective learning rate profiles
-python s1_robust.py --seeds 1 2 3 4 5 --tasks adding --models leaky scalar multigate --device cpu
+python s1_robust.py --seeds 1 2 3 4 5 --tasks adding sinmix --models leaky scalar multigate --device cpu
 
-# S2: Joint anisotropy (4 synthetic tasks)
+# S2: Joint anisotropy (4 synthetic tasks; primary no-clip protocol)
 python s2_robust.py --seeds 1 2 3 4 5 --tasks adding ar2 movingavg delaysum --device cpu
 
 # S2: Joint anisotropy on psMNIST (real-world long-range benchmark)
@@ -106,6 +111,10 @@ python s2_robust.py --seeds 1 2 3 4 5 --tasks adding ar2 movingavg delaysum --de
 # the other hyperparameters match the synthetic-task setup.
 python s2_robust.py --seeds 1 2 3 4 5 --tasks psmnist \
     --T 784 --lags 1 2 4 8 16 32 64 128 256 512 --device cpu
+
+# Optional S2 robustness-control run with uniform global gradient clipping
+python s2_robust.py --seeds 1 2 3 4 5 --tasks adding ar2 movingavg delaysum \
+    --grad-clip 1.0 --out s2_robust_clipped --device cpu
 
 # Matrix-product expansion validation
 python matrixprodexp_robust.py --seeds 0 1 2 3 4 --device cpu
@@ -132,8 +141,9 @@ Outputs are saved in directories specified by the `--out` flag (defaults:
 
 ### S1 -- Effective learning rate profiles
 
-Trains leaky-integrator, scalar-gated, and multi-gated RNNs on the adding task
-with plain SGD. At selected checkpoints, measures the lag-conditioned sensitivity
+Trains leaky-integrator, scalar-gated, and multi-gated RNNs on the adding and
+sinmix tasks with plain SGD. At selected checkpoints, measures the
+lag-conditioned sensitivity
 $S_{t,k} = \| \prod_{j=k+1}^{t} J_j \|_2$ and compares the empirical profile
 against zeroth-order gate-product predictors. Reports the fitted log-log slope
 $s(\ell)$ across training.
@@ -144,8 +154,9 @@ Compares propagation anisotropy (from Jacobian products) with update anisotropy
 (from gradient covariance) across five tasks: four synthetic benchmarks (adding,
 AR(2), moving-average, delay-sum) and one real-world benchmark (permuted
 sequential MNIST, `psmnist`). Three models are trained per task: plain RNN +
-Adam (no gates), scalar-gated RNN + SGD, and multi-gated RNN + SGD, all with
-the same global gradient-norm clipping threshold in the corrected S2 protocol.
+Adam (no gates), scalar-gated RNN + SGD, and multi-gated RNN + SGD. The
+primary protocol uses no gradient clipping; `--grad-clip 1.0` reproduces the
+uniform clipped robustness-control run.
 The pairing of architectures with optimizers is deliberate — the goal is not
 to compare performance across architectures but to verify, via the loss
 curves (`s2_loss_curves.py`), that each architecture+optimizer is in fact
@@ -161,11 +172,11 @@ accuracy, so results remain directly comparable to the synthetic tasks.
 `psmnist` requires `--T 784` exactly and benefits from the extended lag grid
 shown in the command above.
 
-### Matrix-Product Expansion -- First-order validation
+### Matrix-Product Expansion -- Validation
 
-Verifies that the truncation error of the first-order Frechet derivative of
-gated Jacobian products scales as $O(\varepsilon^2)$, for both scalar-gated and
-multi-gated architectures.
+Verifies that the first-order truncation error of gated Jacobian products
+scales as $O(\varepsilon^2)$ and the second-order truncation error scales as
+$O(\varepsilon^3)$, for both scalar-gated and multi-gated architectures.
 
 ---
 
@@ -182,6 +193,7 @@ This runs regression tests for:
 - gate-product indexing
 - matrix-product expansion factorization $J_j = A_j + B_j$
 - first- and second-order residual scaling
+- lag-only baseline fitting on planted exponential data
 
 ---
 

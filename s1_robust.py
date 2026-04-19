@@ -7,8 +7,8 @@ aggregates results (mean ± std), and produces publication-quality plots with
 shaded uncertainty bands and error bars.
 
 Usage:
-  python s1_robust.py --num-seeds 5 --tasks adding --models leaky scalar multigate --device cpu
-  python s1_robust.py --seeds 1 2 3 4 5 --tasks adding --models leaky scalar multigate
+  python s1_robust.py --num-seeds 5 --tasks adding sinmix --models leaky scalar multigate --device cpu
+  python s1_robust.py --seeds 1 2 3 4 5 --tasks adding sinmix --models leaky scalar multigate
   python s1_robust.py --plot-only --out s1_robust   # re-plot from saved JSON
 """
 
@@ -217,7 +217,7 @@ def main():
                     help='Number of seeds (generates 1..N)')
     ap.add_argument('--seeds', type=int, nargs='+', default=None,
                     help='Explicit seed list (overrides --num-seeds)')
-    ap.add_argument('--tasks', type=str, nargs='+', default=['adding'],
+    ap.add_argument('--tasks', type=str, nargs='+', default=['adding', 'sinmix'],
                     choices=['adding', 'recall', 'sinmix', 'short'])
     ap.add_argument('--models', type=str, nargs='+',
                     default=['leaky', 'scalar', 'multigate'],
@@ -230,8 +230,8 @@ def main():
     ap.add_argument('--nh', type=int, default=64)
     ap.add_argument('--no', type=int, default=1)
     ap.add_argument('--mu', type=float, default=1e-2)
-    ap.add_argument('--steps', type=int, default=600)
-    ap.add_argument('--checkpoints', type=str, default='0,50,200,400,600')
+    ap.add_argument('--steps', type=int, default=800)
+    ap.add_argument('--checkpoints', type=str, default='0,50,200,400,600,800')
     ap.add_argument('--trim', type=float, default=0.01)
     ap.add_argument('--device', type=str, default='cpu')
     ap.add_argument('--out', type=str, default='s1_robust')

@@ -9,6 +9,7 @@ error bars.
 Usage:
   python s2_robust.py --num-seeds 5 --tasks adding ar2 movingavg delaysum --device cpu
   python s2_robust.py --num-seeds 5 --tasks psmnist --T 784 --lags 1 2 4 8 16 32 64 128 256 512 --device cpu
+  python s2_robust.py --num-seeds 5 --tasks adding --grad-clip 1.0  # robustness control
   python s2_robust.py --seeds 1 2 3 4 5 --tasks adding
   python s2_robust.py --plot-only --out s2_robust   # re-plot from saved JSON
 """
@@ -38,7 +39,7 @@ from s2_joint_anisotropy import (
 
 def run_single_seed(task, seed, T, B, Bprobe, M, ni, nh, no, iters,
                     checkpoints, lags, pairs_per_lag, svd_k, ai_r, ce_r,
-                    lr_adam, lr_sgd, device_str, grad_clip=1.0):
+                    lr_adam, lr_sgd, device_str, grad_clip=0.0):
     """
     Run one full training + analysis cycle for a single seed.
     Returns a dict with per-checkpoint results for all 3 models.
@@ -149,7 +150,7 @@ def run_single_seed(task, seed, T, B, Bprobe, M, ni, nh, no, iters,
 
 
 def aggregate_and_plot(all_seed_results, seeds, task, checkpoints, lags,
-                       ai_r, ce_r, outdir):
+                       ai_r, ce_r, outdir, config=None):
     """
     Aggregate across seeds and produce robust plots.
     """
@@ -256,6 +257,7 @@ def aggregate_and_plot(all_seed_results, seeds, task, checkpoints, lags,
         "seeds": seeds,
         "n_seeds": n_seeds,
         "checkpoints": ckpts,
+        "config": config or {},
         "aggregated": {},
         "per_seed": {}
     }
@@ -306,11 +308,13 @@ def main():
     ap.add_argument('--num-seeds', type=int, default=5)
     ap.add_argument('--seeds', type=int, nargs='+', default=None)
     ap.add_argument('--tasks', type=str, nargs='+',
-                    default=['adding', 'ar2', 'movingavg', 'delaysum', 'psmnist'],
+                    default=['adding', 'ar2', 'movingavg', 'delaysum'],
                     choices=['adding', 'narma10', 'narma20', 'movingavg', 'delaysum', 'ar2', 'psmnist'],
-                    help="NARMA-10/20 are allowed for ad-hoc runs but excluded from the default "
-                         "set: under the corrected per-step RNG they produce non-finite/heavy-"
-                         "tailed targets at T=120.")
+                    help="Default runs the four T=120 synthetic tasks. Run psMNIST "
+                         "separately with --T 784 and the extended lag grid. NARMA-"
+                         "10/20 are allowed for ad-hoc runs but excluded from the "
+                         "reported defaults: under the corrected per-step RNG they "
+                         "produce non-finite/heavy-tailed targets at T=120.")
     ap.add_argument('--device', default='cpu')
 
     ap.add_argument('--T', type=int, default=120)
@@ -335,10 +339,11 @@ def main():
 
     ap.add_argument('--lr_adam', type=float, default=1e-3)
     ap.add_argument('--lr_sgd', type=float, default=1e-2)
-    ap.add_argument('--grad-clip', type=float, default=1.0,
-                    help='L2 norm for gradient clipping (applied uniformly to all '
-                         'three architecture+optimizer pairs). Set to 0 or a '
-                         'negative value to disable.')
+    ap.add_argument('--grad-clip', type=float, default=0.0,
+                    help='optional L2 norm for global gradient clipping, applied '
+                         'uniformly to all three architecture+optimizer pairs. '
+                         'Default 0 reproduces the primary no-clip paper protocol; '
+                         'pass 1.0 for the robustness-control run.')
     ap.add_argument('--out', type=str, default='s2_robust')
     ap.add_argument('--plot-only', action='store_true',
                     help='Skip training; reload saved JSON data and re-plot only')
@@ -346,6 +351,18 @@ def main():
 
     seeds = args.seeds if args.seeds else list(range(1, args.num_seeds + 1))
     ckpts = sorted(set(args.checkpoints))
+
+    if 'psmnist' in args.tasks:
+        if len(args.tasks) > 1:
+            raise ValueError(
+                "Run psMNIST separately from the synthetic S2 tasks: it requires "
+                "T=784 and an extended lag grid."
+            )
+        if args.T != 784:
+            raise ValueError(
+                f"psMNIST requires --T 784; got --T {args.T}. "
+                "Recommended lags: 1 2 4 8 16 32 64 128 256 512."
+            )
 
     print(f"=== S2 Robust Runner {'(plot-only)' if args.plot_only else ''} ===")
     print(f"Seeds: {seeds}")
@@ -379,7 +396,8 @@ def main():
                 all_seed_results.append(restored)
             aggregate_and_plot(
                 all_seed_results, seeds_loaded, task, ckpts_loaded,
-                args.lags, args.ai_r, args.ce_r, outdir
+                args.lags, args.ai_r, args.ce_r, outdir,
+                config=summary.get("config", {})
             )
         else:
             # --- Full training + analysis --- #
@@ -402,7 +420,26 @@ def main():
 
             aggregate_and_plot(
                 all_seed_results, seeds, task, ckpts,
-                args.lags, args.ai_r, args.ce_r, outdir
+                args.lags, args.ai_r, args.ce_r, outdir,
+                config={
+                    "T": args.T,
+                    "B": args.B,
+                    "Bprobe": args.Bprobe,
+                    "M": args.M,
+                    "ni": args.ni,
+                    "nh": args.nh,
+                    "no": args.no,
+                    "iters": args.iters,
+                    "lags": args.lags,
+                    "pairs_per_lag": args.pairs_per_lag,
+                    "svd_k": args.svd_k,
+                    "ai_r": args.ai_r,
+                    "ce_r": args.ce_r,
+                    "lr_adam": args.lr_adam,
+                    "lr_sgd": args.lr_sgd,
+                    "grad_clip": args.grad_clip,
+                    "primary_protocol": args.grad_clip <= 0,
+                }
             )
 
     print("\n=== S2 Robust Runner Complete ===")

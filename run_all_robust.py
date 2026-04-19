@@ -9,8 +9,10 @@ Usage:
   # Quick multi-seed run with the default 5 seeds
   python run_all_robust.py --device cpu
 
-  # Full paper replication with 20 seeds
+  # Main 20-seed replication for S1, synthetic S2, and matrix-product validation
   python run_all_robust.py --num-seeds 20 --device cpu
+
+  # psMNIST uses T=784 and should be launched separately with s2_robust.py
 
   # Quick verification with 2 seeds and reduced iterations
   python run_all_robust.py --num-seeds 2 --s1-steps 100 --s2-iters 200 --device cpu
@@ -51,13 +53,17 @@ def main():
 
     # S1 overrides
     ap.add_argument('--s1-steps', type=int, default=800)
-    ap.add_argument('--s1-tasks', type=str, nargs='+', default=['adding'])
+    ap.add_argument('--s1-tasks', type=str, nargs='+', default=['adding', 'sinmix'])
     ap.add_argument('--s1-models', type=str, nargs='+',
                     default=['leaky', 'scalar', 'multigate'])
     ap.add_argument('--s1-checkpoints', type=str, default='0,50,200,400,600,800')
 
     # S2 overrides
     ap.add_argument('--s2-iters', type=int, default=1200)
+    ap.add_argument('--s2-grad-clip', type=float, default=0.0,
+                    help='Optional global gradient clip for S2. Default 0 is '
+                         'the primary no-clip protocol; use 1.0 for the clipped '
+                         'robustness-control run.')
     ap.add_argument('--s2-tasks', type=str, nargs='+',
                     default=['adding', 'ar2', 'movingavg', 'delaysum'],
                     help='S2 synthetic tasks for the master runner. psMNIST requires '
@@ -126,6 +132,7 @@ def main():
             '--tasks'] + args.s2_tasks + [
             '--iters', str(args.s2_iters),
             '--checkpoints'] + [str(c) for c in args.s2_checkpoints] + [
+            '--grad-clip', str(args.s2_grad_clip),
             '--device', args.device,
             '--out', os.path.join(args.out_root, 's2_robust'),
         ]

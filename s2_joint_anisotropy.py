@@ -22,10 +22,13 @@ Supported tasks:
   paper for a brief discussion; use these generators only with an explicit
   data-level sanitation policy.
 
-Optimizer protocol (uniform across all three architectures):
-  • plain RNN  + Adam(lr=1e-3) + global gradient-norm clipping (max norm 1)
-  • scalar RNN + SGD (lr=1e-2) + global gradient-norm clipping (max norm 1)
-  • multi  RNN + SGD (lr=1e-2) + global gradient-norm clipping (max norm 1)
+Optimizer protocol:
+  • plain RNN  + Adam(lr=1e-3), no gates
+  • scalar RNN + SGD(lr=1e-2), scalar gate
+  • multi  RNN + SGD(lr=1e-2), per-neuron gates
+
+The primary paper runs use no gradient clipping. Pass `--grad-clip 1.0` to
+reproduce the clipped robustness-control run used in the rebuttal.
 
 Numerical notes:
   • Training runs in float32, but `product_matrix` accumulates Jacobian
@@ -42,6 +45,10 @@ Examples:
 
   python s2_joint_anisotropy.py --task ar2 --out s2/ar2 --device cpu \
     --iters 1200 --checkpoints 0 400 800 1200
+
+  python s2_joint_anisotropy.py --task psmnist --T 784 \
+    --lags 1 2 4 8 16 32 64 128 256 512 \
+    --out s2/psmnist --device cpu
 """
 import argparse, os, json, math
 import numpy as np
@@ -533,13 +540,13 @@ def energy_concentration(sigmas, r=10):
 # -------------------------------- training -------------------------------- #
 
 def train_with_opt(model, opt, task, T, ni_total, device, iters, B, ckpt_set,
-                   grad_clip=1.0, record_trace=False):
+                   grad_clip=0.0, record_trace=False):
     """Train `model` with `opt` on `task`.
 
-    Uniform optimizer protocol across all three architectures (plain+Adam,
-    scalar+SGD, multi+SGD): before each `opt.step()`, gradients are globally
-    clipped to have L2 norm at most `grad_clip`. Set `grad_clip <= 0` or
-    `grad_clip == float('inf')` to disable clipping.
+    The default primary protocol applies no clipping. If `grad_clip` is a
+    positive finite value, gradients are globally clipped to have L2 norm at
+    most that value before `opt.step()`; use this for robustness controls.
+    Set `grad_clip <= 0` or `grad_clip == float('inf')` to disable clipping.
 
     If `record_trace=True`, returns a dict with per-iter loss and *pre-clip*
     grad L2 norm, which is used by `s2_loss_curves.py` for the training-
@@ -582,7 +589,7 @@ def train_all_models(args, ckpt_set, device):
     scalar = ScalarGateRNN(args.ni, args.nh, args.no).to(device)
     multi  = MultiGateRNN(args.ni, args.nh, args.no).to(device)
 
-    clip = getattr(args, 'grad_clip', 1.0)
+    clip = getattr(args, 'grad_clip', 0.0)
     ck_plain  = train_with_opt(plain,  optim.Adam(plain.parameters(),  lr=args.lr_adam),
                                args.task, args.T, args.ni, device, args.iters, args.B, ckpt_set,
                                grad_clip=clip)
@@ -704,9 +711,9 @@ def main():
     ap.add_argument('--nh', type=int, default=64)
     ap.add_argument('--no', type=int, default=1)
 
-    ap.add_argument('--iters', type=int, default=800)
+    ap.add_argument('--iters', type=int, default=1200)
     ap.add_argument('--checkpoints', type=int, nargs='+',
-                    default=[0, 400, 800])
+                    default=[0, 400, 800, 1200])
 
     ap.add_argument('--lags', type=int, nargs='+', default=[1,2,4,8,12,16,24,32,40])
     ap.add_argument('--pairs-per-lag', type=int, default=64)
@@ -716,10 +723,11 @@ def main():
 
     ap.add_argument('--lr_adam', type=float, default=1e-3)
     ap.add_argument('--lr_sgd', type=float, default=1e-2)
-    ap.add_argument('--grad-clip', type=float, default=1.0,
-                    help='global gradient L2-norm clip (applied before opt.step), '
-                         'uniform across all three architecture+optimizer pairs. '
-                         'Set <=0 or inf to disable.')
+    ap.add_argument('--grad-clip', type=float, default=0.0,
+                    help='optional global gradient L2-norm clip applied before '
+                         'opt.step. Default 0 reproduces the primary no-clip '
+                         'paper protocol; pass 1.0 for the robustness-control '
+                         'run. Set <=0 or inf to disable.')
     args = ap.parse_args()
 
     ensure_dir(args.out)
@@ -751,6 +759,21 @@ def main():
         "ce_r": args.ce_r,
         "svd_k": args.svd_k,
         "M_gradcov": args.M,
+        "config": {
+            "T": args.T,
+            "B": args.B,
+            "Bprobe": args.Bprobe,
+            "M": args.M,
+            "ni": args.ni,
+            "nh": args.nh,
+            "no": args.no,
+            "iters": args.iters,
+            "pairs_per_lag": args.pairs_per_lag,
+            "lr_adam": args.lr_adam,
+            "lr_sgd": args.lr_sgd,
+            "grad_clip": args.grad_clip,
+            "primary_protocol": args.grad_clip <= 0,
+        },
         "per_ckpt": {}
     }
 

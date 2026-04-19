@@ -2,9 +2,9 @@
 """
 matrixprodexp_robust.py — Multi-seed robust wrapper for matrix-product expansion validation.
 
-Runs the matrixprodexp_check.py first-order expansion validation across multiple
-random seeds, aggregates results (mean ± std), and produces publication-quality
-plots with shaded uncertainty bands.
+Runs the matrixprodexp_check.py first- and second-order expansion validation
+across multiple random seeds, aggregates results (mean ± std), and produces
+publication-quality plots with shaded uncertainty bands.
 
 Includes outlier detection: seeds whose truncation error at ε=1 falls outside
 1.5×IQR of the distribution are flagged and excluded from aggregation/plotting.

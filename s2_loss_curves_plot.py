@@ -8,9 +8,10 @@ and generate a two-panel learning-curve figure per task:
 
 Both panels show median + IQR over seeds for each architecture+optimizer.
 
-A horizontal dashed line on the grad-norm panel marks the clipping threshold
-(recorded in the JSON as `grad_clip`, default 1.0) so readers can see how
-often / how hard clipping was kicking in.
+If the JSON records a positive `grad_clip`, a horizontal dashed line marks the
+clipping threshold so readers can see how often clipping would rescale the
+gradient. For the primary no-clip protocol (`grad_clip=0`), no threshold line is
+drawn.
 
 Usage:
   python s2_loss_curves_plot.py --in-dir results/s2_loss_curves
