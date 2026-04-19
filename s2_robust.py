@@ -7,7 +7,8 @@ aggregates results (mean ± std), and produces publication-quality plots with
 error bars.
 
 Usage:
-  python s2_robust.py --num-seeds 5 --tasks adding ar2 movingavg delaysum narma10 --device cpu
+  python s2_robust.py --num-seeds 5 --tasks adding ar2 movingavg delaysum --device cpu
+  python s2_robust.py --num-seeds 5 --tasks psmnist --T 784 --lags 1 2 4 8 16 32 64 128 256 512 --device cpu
   python s2_robust.py --seeds 1 2 3 4 5 --tasks adding
   python s2_robust.py --plot-only --out s2_robust   # re-plot from saved JSON
 """
@@ -37,7 +38,7 @@ from s2_joint_anisotropy import (
 
 def run_single_seed(task, seed, T, B, Bprobe, M, ni, nh, no, iters,
                     checkpoints, lags, pairs_per_lag, svd_k, ai_r, ce_r,
-                    lr_adam, lr_sgd, device_str):
+                    lr_adam, lr_sgd, device_str, grad_clip=1.0):
     """
     Run one full training + analysis cycle for a single seed.
     Returns a dict with per-checkpoint results for all 3 models.
@@ -58,11 +59,14 @@ def run_single_seed(task, seed, T, B, Bprobe, M, ni, nh, no, iters,
     multi = MultiGateRNN(ni, nh, no).to(device)
 
     ck_plain = train_with_opt(plain, optim_module.Adam(plain.parameters(), lr=lr_adam),
-                              task, T, ni, device, iters, B, ckpt_set)
+                              task, T, ni, device, iters, B, ckpt_set,
+                              grad_clip=grad_clip)
     ck_scalar = train_with_opt(scalar, optim_module.SGD(scalar.parameters(), lr=lr_sgd),
-                               task, T, ni, device, iters, B, ckpt_set)
+                               task, T, ni, device, iters, B, ckpt_set,
+                               grad_clip=grad_clip)
     ck_multi = train_with_opt(multi, optim_module.SGD(multi.parameters(), lr=lr_sgd),
-                              task, T, ni, device, iters, B, ckpt_set)
+                              task, T, ni, device, iters, B, ckpt_set,
+                              grad_clip=grad_clip)
 
     rng = np.random.RandomState(seed)
     results = {}
@@ -302,8 +306,11 @@ def main():
     ap.add_argument('--num-seeds', type=int, default=5)
     ap.add_argument('--seeds', type=int, nargs='+', default=None)
     ap.add_argument('--tasks', type=str, nargs='+',
-                    default=['adding', 'ar2', 'movingavg', 'delaysum', 'narma10'],
-                    choices=['adding', 'narma10', 'narma20', 'movingavg', 'delaysum', 'ar2'])
+                    default=['adding', 'ar2', 'movingavg', 'delaysum', 'psmnist'],
+                    choices=['adding', 'narma10', 'narma20', 'movingavg', 'delaysum', 'ar2', 'psmnist'],
+                    help="NARMA-10/20 are allowed for ad-hoc runs but excluded from the default "
+                         "set: under the corrected per-step RNG they produce non-finite/heavy-"
+                         "tailed targets at T=120.")
     ap.add_argument('--device', default='cpu')
 
     ap.add_argument('--T', type=int, default=120)
@@ -328,6 +335,10 @@ def main():
 
     ap.add_argument('--lr_adam', type=float, default=1e-3)
     ap.add_argument('--lr_sgd', type=float, default=1e-2)
+    ap.add_argument('--grad-clip', type=float, default=1.0,
+                    help='L2 norm for gradient clipping (applied uniformly to all '
+                         'three architecture+optimizer pairs). Set to 0 or a '
+                         'negative value to disable.')
     ap.add_argument('--out', type=str, default='s2_robust')
     ap.add_argument('--plot-only', action='store_true',
                     help='Skip training; reload saved JSON data and re-plot only')
@@ -384,7 +395,7 @@ def main():
                     lags=args.lags, pairs_per_lag=args.pairs_per_lag,
                     svd_k=args.svd_k, ai_r=args.ai_r, ce_r=args.ce_r,
                     lr_adam=args.lr_adam, lr_sgd=args.lr_sgd,
-                    device_str=args.device
+                    device_str=args.device, grad_clip=args.grad_clip
                 )
                 all_seed_results.append(res)
                 print("done")

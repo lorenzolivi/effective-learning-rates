@@ -12,14 +12,32 @@ Supported tasks:
   • ar2         – AR(2) latent process regression
   • movingavg   – moving average over a sliding window
   • delaysum    – weighted sum at fixed delays
-  • narma10     – NARMA-10 nonlinear sequence regression
-  • narma20     – NARMA-20 (longer horizon variant)
+  • psmnist     – Permuted Sequential MNIST (real-world long-range benchmark)
+
+  NARMA-10 and NARMA-20 (`make_narma10_batch`, `make_narma20_batch`) are kept
+  in the code for reference but are NOT part of the reported S2 runs. Under
+  the corrected per-step RNG, our NARMA configuration at T=120 produces rare
+  non-finite and heavy-tailed targets (outliers up to ~1e45 in float64), so
+  MSE training becomes numerically unstable in a task-intrinsic way. See the
+  paper for a brief discussion; use these generators only with an explicit
+  data-level sanitation policy.
+
+Optimizer protocol (uniform across all three architectures):
+  • plain RNN  + Adam(lr=1e-3) + global gradient-norm clipping (max norm 1)
+  • scalar RNN + SGD (lr=1e-2) + global gradient-norm clipping (max norm 1)
+  • multi  RNN + SGD (lr=1e-2) + global gradient-norm clipping (max norm 1)
+
+Numerical notes:
+  • Training runs in float32, but `product_matrix` accumulates Jacobian
+    products in float64 so long-lag products (e.g. psMNIST up to lag 512) do
+    not underflow.
+  • `anisotropy_index`, `energy_concentration`, and `gradcov_metrics_from_G`
+    all use scale-free zero handling: degenerate spectra (all non-positive
+    or non-finite) return NaN, and CE is computed against the full singular
+    spectrum rather than a truncated top-k spectrum.
 
 Examples:
   python s2_joint_anisotropy.py --task adding --out s2/adding --device cpu \
-    --iters 1200 --checkpoints 0 400 800 1200
-
-  python s2_joint_anisotropy.py --task narma10 --out s2/narma10 --device cpu \
     --iters 1200 --checkpoints 0 400 800 1200
 
   python s2_joint_anisotropy.py --task ar2 --out s2/ar2 --device cpu \
@@ -70,10 +88,25 @@ def safe_unit(x):
 
 # -------------------------------- tasks ----------------------------------- #
 
+def _local_or_global_generator(device, seed):
+    """Return a seeded local torch.Generator if `seed` is given, else None.
+
+    Passing `generator=None` to torch.rand/torch.randint etc. falls back to
+    the global default RNG, which is what we want during training: the
+    global RNG has been seeded once at the start of a seed-run by
+    `set_seed(seed)` and advances naturally across iterations, so each call
+    to `make_batch(..., seed=None)` draws a fresh batch. Using a fresh
+    unseeded `torch.Generator()` on every call would instead silently
+    reproduce the same batch at every iteration (#P0).
+    """
+    if seed is None:
+        return None
+    return torch.Generator(device=device).manual_seed(int(seed))
+
+
 @torch.no_grad()
 def make_adding_batch(T, B, ni_total, device, seed=None):
-    g = torch.Generator(device=device)
-    if seed is not None: g = g.manual_seed(seed)
+    g = _local_or_global_generator(device, seed)
     ni_base = ni_total - 1
     x = torch.rand((B, T, ni_base), generator=g, device=device, dtype=torch.float32)
     m = torch.zeros((B, T, 1), device=device, dtype=torch.float32)
@@ -87,8 +120,7 @@ def make_adding_batch(T, B, ni_total, device, seed=None):
 
 @torch.no_grad()
 def make_narma10_batch(T, B, ni_total, device, seed=None):
-    g = torch.Generator(device=device)
-    if seed is not None: g = g.manual_seed(seed)
+    g = _local_or_global_generator(device, seed)
     u1 = 0.5 * torch.rand((B, T), generator=g, device=device, dtype=torch.float32)
     u = torch.zeros((B, T, ni_total), device=device, dtype=torch.float32)
     u[:, :, 0] = u1
@@ -109,8 +141,7 @@ def make_narma20_batch(T, B, ni_total, device, seed=None):
     One common NARMA20 variant:
       y_{t+1} = 0.1*y_t + 0.04*y_t * sum_{i=0..19} y_{t-i} + 1.5*u_{t-19}*u_t + 0.2
     """
-    g = torch.Generator(device=device)
-    if seed is not None: g = g.manual_seed(seed)
+    g = _local_or_global_generator(device, seed)
     u1 = 0.5 * torch.rand((B, T), generator=g, device=device, dtype=torch.float32)
     u = torch.zeros((B, T, ni_total), device=device, dtype=torch.float32)
     u[:, :, 0] = u1
@@ -131,8 +162,7 @@ def make_movingavg_batch(T, B, ni_total, device, seed=None, W=8):
     Moving-average regression:
       u[:, :, 0] ~ U(0,1). Target y = mean of last W values: (1/W) * sum_{i=T-W..T-1} u[:, i, 0].
     """
-    g = torch.Generator(device=device)
-    if seed is not None: g = g.manual_seed(seed)
+    g = _local_or_global_generator(device, seed)
     u = torch.rand((B, T, ni_total), generator=g, device=device, dtype=torch.float32)
     u[:, :, 1:] = 0.0  # keep only first channel active
     W = min(W, T)
@@ -145,8 +175,7 @@ def make_delaysum_batch(T, B, ni_total, device, seed=None, delays=(4,12,24,36), 
     Delay-sum regression (fixed taps on first channel):
       y = sum_i w_i * u[:, T-1 - d_i, 0], clamped for early t.
     """
-    g = torch.Generator(device=device)
-    if seed is not None: g = g.manual_seed(seed)
+    g = _local_or_global_generator(device, seed)
     u = torch.rand((B, T, ni_total), generator=g, device=device, dtype=torch.float32)
     u[:, :, 1:] = 0.0
     d = np.array(delays, dtype=int)
@@ -170,8 +199,7 @@ def make_ar2_batch(T, B, ni_total, device, seed=None, a1=1.6, a2=-0.7, noise_std
     Target: x_T.
     Coeffs chosen to be stable (roots inside unit circle).
     """
-    g = torch.Generator(device=device)
-    if seed is not None: g = g.manual_seed(seed)
+    g = _local_or_global_generator(device, seed)
     u = torch.rand((B, T, ni_total), generator=g, device=device, dtype=torch.float32)
     x = torch.zeros(B, T+1, device=device, dtype=torch.float32)
     eps = noise_std * torch.randn((B, T+1), generator=g, device=device, dtype=torch.float32)
@@ -195,8 +223,93 @@ def make_batch(task, T, B, ni, device, seed=None):
         return make_delaysum_batch(T, B, ni, device, seed, delays=(4,12,24,36))
     elif task == 'ar2':
         return make_ar2_batch(T, B, ni, device, seed)
+    elif task == 'psmnist':
+        return make_psmnist_batch(T, B, ni, device, seed)
     else:
         raise ValueError(f"Unknown task: {task}")
+
+
+# --------------------------- real-world task (psMNIST) -------------------- #
+
+# Module-level cache so MNIST is loaded once per process.
+_PSMNIST_CACHE = {}
+
+@torch.no_grad()
+def make_psmnist_batch(T, B, ni_total, device, seed=None):
+    """
+    Permuted Sequential MNIST (psMNIST). Each 28x28 MNIST training image is
+    flattened to a length-784 pixel sequence, a fixed random permutation is
+    applied, and the sequence is fed to the RNN pixel-by-pixel on channel 0.
+    Remaining input channels are zeroed (consistent with movingavg/delaysum).
+
+    The regression target is the digit label (0..9), normalized to [0, 1] by
+    dividing by 9 so that the existing MSE pipeline is preserved unchanged.
+    This is intentionally a *regression surrogate* of psMNIST rather than the
+    standard 10-way classification task: the S2 measurements (Jacobian AI/CE,
+    gradient-covariance AI/CE, per-step r_j) are loss-agnostic and characterize
+    transport and update geometry, not classification accuracy.
+
+    The pixel permutation is seed-independent (fixed with RNG seed 1234), so
+    the task itself is identical across seeds; the `seed` argument controls
+    only which examples are drawn into each batch (when explicitly passed),
+    and falls back to the global default RNG otherwise (so that training
+    iterations advance naturally across calls).
+
+    psMNIST canonically uses T = 784; the current analysis pipeline also
+    assumes T == 784 (downstream `sample_tk_pairs` uses the caller's T, so
+    any T != 784 would desynchronize data length and pair indexing). We
+    therefore require T == 784 exactly.
+    """
+    if int(T) != 784:
+        raise ValueError(
+            f"psMNIST requires T=784 (canonical sequence length); got T={T}. "
+            "The downstream analysis pipeline (sample_tk_pairs, product_matrix) "
+            "uses the caller's T, so any other value would produce out-of-range "
+            "indices. Please re-run with --T 784."
+        )
+    if 'images' not in _PSMNIST_CACHE:
+        try:
+            import torchvision
+            import torchvision.transforms as tf
+        except ImportError as e:
+            raise ImportError(
+                "psMNIST requires torchvision. Install with: "
+                "pip install torchvision --break-system-packages"
+            ) from e
+        root = os.path.expanduser('~/.cache/mnist')
+        os.makedirs(root, exist_ok=True)
+        ds = torchvision.datasets.MNIST(
+            root=root, train=True, download=True,
+            transform=tf.Compose([tf.ToTensor()])
+        )
+        # Stack into tensors: images (N, 784) in [0,1], labels (N,) int64.
+        N = len(ds)
+        images = torch.zeros(N, 784, dtype=torch.float32)
+        labels = torch.zeros(N, dtype=torch.long)
+        for i in range(N):
+            img, lab = ds[i]
+            images[i] = img.view(-1)
+            labels[i] = lab
+        # Fixed seed-independent pixel permutation.
+        perm_g = torch.Generator().manual_seed(1234)
+        perm = torch.randperm(784, generator=perm_g)
+        _PSMNIST_CACHE['images'] = images[:, perm].contiguous()
+        _PSMNIST_CACHE['labels'] = labels
+        print("[psmnist] Loaded MNIST (N={}), applied fixed pixel permutation. "
+              "Using regression-surrogate targets: label/9 in [0,1] under MSE."
+              .format(N), flush=True)
+    images = _PSMNIST_CACHE['images']
+    labels = _PSMNIST_CACHE['labels']
+    N = images.shape[0]
+
+    g = _local_or_global_generator('cpu', seed)  # index generator on CPU
+    idx = torch.randint(0, N, (B,), generator=g)
+    seq = images[idx].to(device)                                  # (B, 784)
+    y = (labels[idx].float() / 9.0).unsqueeze(1).to(device)       # (B, 1)
+
+    u = torch.zeros(B, 784, ni_total, device=device, dtype=torch.float32)
+    u[:, :, 0] = seq
+    return u, y
 
 # -------------------------------- models ---------------------------------- #
 
@@ -357,46 +470,111 @@ def sample_tk_pairs(T, B, lags, per_lag=64, rng=None):
 
 @torch.no_grad()
 def product_matrix(Js, b, t, k):
+    """Compute M_{t,k} = J_t J_{t-1} ... J_{k+1} in float64.
+
+    Training can run in float32 for speed, but the product of many Jacobians
+    underflows float32 at long lags (O(100+) factors). We therefore cast each
+    Jacobian to float64 before accumulation so the product is numerically
+    meaningful across the full psMNIST lag grid (up to 512). This is the only
+    place the Jacobians are cast; the training path is unaffected.
+    """
     nh = Js[0].shape[-1]
-    M = torch.eye(nh, device=Js[0].device, dtype=Js[0].dtype)
+    M = torch.eye(nh, device=Js[0].device, dtype=torch.float64)
     for j in range(t, k, -1):
-        M = torch.matmul(Js[j-1][b], M)
+        M = torch.matmul(Js[j-1][b].to(torch.float64), M)
     return M
 
 @torch.no_grad()
 def topk_svd(M, k=16):
+    """Return full singular spectrum `S` (all singular values) and top-k U, Vh.
+
+    CE is defined as top-r energy over the **full** spectrum, so we must keep
+    all singular values. U and V are truncated to `k` columns only because the
+    downstream code stores them for direction-level analysis; S is returned in
+    full for the metrics.
+    """
     M64 = M.to(torch.float64)
     U, S, Vh = torch.linalg.svd(M64, full_matrices=False)
-    k = min(k, S.shape[-1])
-    return U[:, :k], S[:k], Vh[:k, :]
+    k_ret = min(k, S.shape[-1])
+    return U[:, :k_ret], S, Vh[:k_ret, :]
 
 def anisotropy_index(sigmas, r=10):
+    """AI = s[0] / s[r-1]. Scale-free: degenerate spectra → NaN, no epsilon.
+
+    An absolute epsilon in the denominator would bias AI toward zero whenever
+    the spectrum itself underflows (e.g. very long-lag Jacobian products), so
+    we return NaN instead — downstream aggregation uses nanmedian/nanquantile.
+    """
     s = to_np(sigmas)
-    if s.size == 0: return np.nan
+    if s.size == 0 or not np.any(np.isfinite(s)):
+        return np.nan
     rr = min(max(1, r), len(s))
-    return float(s[0] / (s[rr-1] + 1e-12))
+    s0, srr = s[0], s[rr - 1]
+    if not (np.isfinite(s0) and np.isfinite(srr)) or s0 <= 0 or srr <= 0:
+        return np.nan
+    return float(s0 / srr)
 
 def energy_concentration(sigmas, r=10):
+    """CE = sum(s[:r]^2) / sum(s^2) over the **full** spectrum (scale-free).
+
+    Returns NaN if the spectrum is degenerate (all non-positive or non-finite).
+    No absolute epsilon — see `anisotropy_index` for the rationale.
+    """
     s = to_np(sigmas)
-    if s.size == 0: return np.nan
+    if s.size == 0 or not np.any(np.isfinite(s)):
+        return np.nan
     rr = min(max(1, r), len(s))
-    s2 = (s**2).sum() + 1e-12
-    top = (s[:rr]**2).sum()
-    return float(top / s2)
+    total = float(np.sum(s ** 2))
+    top = float(np.sum(s[:rr] ** 2))
+    if not np.isfinite(total) or total <= 0:
+        return np.nan
+    return top / total
 
 # -------------------------------- training -------------------------------- #
 
-def train_with_opt(model, opt, task, T, ni_total, device, iters, B, ckpt_set):
+def train_with_opt(model, opt, task, T, ni_total, device, iters, B, ckpt_set,
+                   grad_clip=1.0, record_trace=False):
+    """Train `model` with `opt` on `task`.
+
+    Uniform optimizer protocol across all three architectures (plain+Adam,
+    scalar+SGD, multi+SGD): before each `opt.step()`, gradients are globally
+    clipped to have L2 norm at most `grad_clip`. Set `grad_clip <= 0` or
+    `grad_clip == float('inf')` to disable clipping.
+
+    If `record_trace=True`, returns a dict with per-iter loss and *pre-clip*
+    grad L2 norm, which is used by `s2_loss_curves.py` for the training-
+    stability diagnostic. Otherwise returns only the state_dict checkpoints.
+    """
     loss_fn = nn.MSELoss()
     ckpts = {}
-    for it in range(iters+1):
+    losses = []
+    grad_norms = []
+    do_clip = (grad_clip is not None) and (grad_clip > 0) and np.isfinite(grad_clip)
+
+    for it in range(iters + 1):
         u, y = make_batch(task, T, B, ni_total, device)
         u = u + 1e-6 * torch.randn_like(u)  # tiny jitter for GradCov stability
         yhat, _ = model.forward_buffers(u)
         loss = loss_fn(yhat, y)
-        opt.zero_grad(); loss.backward(); opt.step()
+        opt.zero_grad()
+        loss.backward()
+        # Measure pre-clip gradient L2 norm, then clip if enabled.
+        if record_trace or do_clip:
+            gn_pre = float(torch.nn.utils.clip_grad_norm_(
+                model.parameters(),
+                max_norm=(grad_clip if do_clip else float('inf')),
+            ).item())
+        else:
+            gn_pre = float('nan')
+        opt.step()
+        if record_trace:
+            losses.append(float(loss.detach().cpu().item()))
+            grad_norms.append(gn_pre)
         if it in ckpt_set:
-            ckpts[it] = {k: v.detach().cpu().clone() for k,v in model.state_dict().items()}
+            ckpts[it] = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if record_trace:
+        return ckpts, {'loss': losses, 'grad_norm_preclip': grad_norms}
     return ckpts
 
 def train_all_models(args, ckpt_set, device):
@@ -404,12 +582,16 @@ def train_all_models(args, ckpt_set, device):
     scalar = ScalarGateRNN(args.ni, args.nh, args.no).to(device)
     multi  = MultiGateRNN(args.ni, args.nh, args.no).to(device)
 
+    clip = getattr(args, 'grad_clip', 1.0)
     ck_plain  = train_with_opt(plain,  optim.Adam(plain.parameters(),  lr=args.lr_adam),
-                               args.task, args.T, args.ni, device, args.iters, args.B, ckpt_set)
+                               args.task, args.T, args.ni, device, args.iters, args.B, ckpt_set,
+                               grad_clip=clip)
     ck_scalar = train_with_opt(scalar, optim.SGD(scalar.parameters(), lr=args.lr_sgd),
-                               args.task, args.T, args.ni, device, args.iters, args.B, ckpt_set)
+                               args.task, args.T, args.ni, device, args.iters, args.B, ckpt_set,
+                               grad_clip=clip)
     ck_multi  = train_with_opt(multi,  optim.SGD(multi.parameters(),  lr=args.lr_sgd),
-                               args.task, args.T, args.ni, device, args.iters, args.B, ckpt_set)
+                               args.task, args.T, args.ni, device, args.iters, args.B, ckpt_set,
+                               grad_clip=clip)
     return plain, scalar, multi, ck_plain, ck_scalar, ck_multi
 
 # ------------------------- Gradient covariance (robust) ------------------- #
@@ -462,6 +644,13 @@ def collect_grad_matrix(model, task, T, Bprobe, ni_total, M_total, device, base_
     return G
 
 def gradcov_metrics_from_G(G, r=10):
+    """AI, CE of gradient-covariance spectrum, with scale-free zero handling.
+
+    Matches the policy used in `anisotropy_index` / `energy_concentration`:
+    no absolute epsilon in denominators; degenerate spectra (all non-positive
+    or non-finite) return NaN, so downstream nanmedian aggregation is honest.
+    CE is computed over the **full** singular spectrum.
+    """
     M, P = G.shape
     rr = max(1, min(r, min(M, P)))
     try:
@@ -480,10 +669,20 @@ def gradcov_metrics_from_G(G, r=10):
             evals, _ = torch.linalg.eigh(C)
         evals = torch.clamp(evals, min=0.0).cpu().numpy()
         S = np.sqrt(np.sort(evals)[::-1])
-    if S.size == 0 or S[0] <= 0:
+    if S.size == 0 or not np.any(np.isfinite(S)):
         return float('nan'), float('nan')
-    AI = float(S[0] / (S[rr-1] + 1e-12))
-    CE = float(np.sum(S[:rr]**2) / (np.sum(S**2) + 1e-12))
+    s0 = float(S[0])
+    srr = float(S[rr - 1])
+    total = float(np.sum(S ** 2))
+    top = float(np.sum(S[:rr] ** 2))
+    if not (np.isfinite(s0) and np.isfinite(srr)) or s0 <= 0 or srr <= 0:
+        AI = float('nan')
+    else:
+        AI = s0 / srr
+    if not np.isfinite(total) or total <= 0:
+        CE = float('nan')
+    else:
+        CE = top / total
     return AI, CE
 
 # ----------------------------------- main --------------------------------- #
@@ -491,7 +690,7 @@ def gradcov_metrics_from_G(G, r=10):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--out', required=True)
-    ap.add_argument('--task', choices=['adding','narma10','narma20','movingavg','delaysum','ar2'],
+    ap.add_argument('--task', choices=['adding','narma10','narma20','movingavg','delaysum','ar2','psmnist'],
                     default='adding')
     ap.add_argument('--device', default='cpu')
     ap.add_argument('--seed', type=int, default=1)
@@ -517,6 +716,10 @@ def main():
 
     ap.add_argument('--lr_adam', type=float, default=1e-3)
     ap.add_argument('--lr_sgd', type=float, default=1e-2)
+    ap.add_argument('--grad-clip', type=float, default=1.0,
+                    help='global gradient L2-norm clip (applied before opt.step), '
+                         'uniform across all three architecture+optimizer pairs. '
+                         'Set <=0 or inf to disable.')
     args = ap.parse_args()
 
     ensure_dir(args.out)

@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from s1_effective_lr import (
     set_seed, build_model, make_batch,
     compute_J_blocks, product_sensitivities, gate_product_predictor,
-    per_lag_median_profile, fit_loglog_slope, to_numpy
+    per_lag_median_profile, fit_loglog_slope, fit_lag_only_baseline, to_numpy
 )
 
 
@@ -59,6 +59,7 @@ def run_single_seed(task, model_kind, seed, T, Btrain, Bprobe, ni, nh, no,
             T, Bprobe, dev, alpha=alpha
         )
         s, r2, lo, hi = fit_loglog_slope(S, GP, trim=trim)
+        lam_lag, r2_lag = fit_lag_only_baseline(S, GP, trim=trim)
         S_med, GP_med = per_lag_median_profile(S, GP)
         eps = 1e-12
         S_norm = S_med / (S_med[0] + eps)
@@ -68,6 +69,8 @@ def run_single_seed(task, model_kind, seed, T, Btrain, Bprobe, ni, nh, no,
         results[ckpt_iter] = {
             "slope": float(s) if np.isfinite(s) else None,
             "R2": float(r2) if np.isfinite(r2) else None,
+            "R2_lag_baseline": float(r2_lag) if np.isfinite(r2_lag) else None,
+            "lag_decay_lambda": float(lam_lag) if np.isfinite(lam_lag) else None,
             "S_norm": to_numpy(S_norm).tolist(),
             "P0_norm": to_numpy(P0_norm).tolist(),
             "Pf_norm": to_numpy(Pf_norm).tolist(),
@@ -106,6 +109,7 @@ def aggregate_and_plot(all_seed_results, seeds, task, model_kind, checkpoints, T
         pf_profiles = []
         slopes = []
         r2s = []
+        r2s_lag = []
         for sr in all_seed_results:
             if it in sr and sr[it]["slope"] is not None:
                 profiles.append(np.array(sr[it]["S_norm"]))
@@ -113,6 +117,8 @@ def aggregate_and_plot(all_seed_results, seeds, task, model_kind, checkpoints, T
                 pf_profiles.append(np.array(sr[it]["Pf_norm"]))
                 slopes.append(sr[it]["slope"])
                 r2s.append(sr[it]["R2"])
+                r2_lag_val = sr[it].get("R2_lag_baseline")
+                r2s_lag.append(r2_lag_val if r2_lag_val is not None else np.nan)
         if len(profiles) == 0:
             continue
         agg[it] = {
@@ -121,6 +127,7 @@ def aggregate_and_plot(all_seed_results, seeds, task, model_kind, checkpoints, T
             "pf_profiles": np.array(pf_profiles),
             "slopes": np.array(slopes),
             "r2s": np.array(r2s),
+            "r2s_lag": np.array(r2s_lag),
         }
 
     # --- Per-checkpoint profile plots with shaded bands --- #
@@ -180,11 +187,14 @@ def aggregate_and_plot(all_seed_results, seeds, task, model_kind, checkpoints, T
         "per_seed": {}
     }
     for it, d in agg.items():
+        r2_lag_valid = d["r2s_lag"][np.isfinite(d["r2s_lag"])]
         summary["aggregated"][int(it)] = {
             "slope_mean": float(d["slopes"].mean()),
             "slope_std": float(d["slopes"].std()),
             "R2_mean": float(d["r2s"].mean()),
             "R2_std": float(d["r2s"].std()),
+            "R2_lag_baseline_mean": float(r2_lag_valid.mean()) if len(r2_lag_valid) > 0 else None,
+            "R2_lag_baseline_std": float(r2_lag_valid.std()) if len(r2_lag_valid) > 0 else None,
         }
     for i, seed in enumerate(seeds):
         summary["per_seed"][int(seed)] = {}
