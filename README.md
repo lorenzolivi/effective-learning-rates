@@ -76,19 +76,47 @@ python run_all_robust.py --num-seeds 20 --s1-tasks adding sinmix --device cpu
 python s2_robust.py --seeds $(seq 1 20) --tasks psmnist \
     --T 784 --lags 1 2 4 8 16 32 64 128 256 512 \
     --out s2_robust --device cpu
+
+# S2 optimization diagnostics (loss + pre-clip gradient norm) -- 20 seeds,
+# primary (no-clip) protocol. The s2_loss_curves.py call writes the JSON
+# outputs (loss_curves_*.json); s2_loss_curves_plot.py renders the figures
+# (loss_curve_*.png) and prints the per-task summaries used for
+# Table tab:s2_gradnorm in the supplement.
+python s2_loss_curves.py --out results/s2_loss_curves_v3_noclip \
+    --tasks adding ar2 movingavg delaysum psmnist \
+    --seeds $(seq 1 20) --iters 1200 --device cpu
+python s2_loss_curves_plot.py --in-dir results/s2_loss_curves_v3_noclip
+
+# Clipped robustness counterpart (grad_clip=1.0).
+python s2_loss_curves.py --out results/s2_loss_curves_v3 \
+    --tasks adding ar2 movingavg delaysum psmnist \
+    --seeds $(seq 1 20) --iters 1200 --grad-clip 1.0 --device cpu
+python s2_loss_curves_plot.py --in-dir results/s2_loss_curves_v3
 ```
 
 The master runner covers S1, the four synthetic S2 tasks, and the
 matrix-product expansion validation. psMNIST is launched separately because it
 uses the canonical sequence length `T=784` and a longer lag grid than the
-synthetic S2 tasks. On a modern CPU, expect an overnight run for the complete
-20-seed replication. To use a GPU, pass `--device cuda` to both commands.
+synthetic S2 tasks. The two `s2_loss_curves.py` + `s2_loss_curves_plot.py`
+pairs produce the JSON outputs and corresponding figures/summary tables for
+the supplementary optimization diagnostics (no-clip and clipped protocols),
+including the numbers used in Table `tab:s2_gradnorm`. On a modern CPU,
+expect an overnight run for the complete 20-seed replication. To use a GPU,
+pass `--device cuda` to all commands.
 
 ```bash
 python run_all_robust.py --num-seeds 20 --s1-tasks adding sinmix --device cuda
 python s2_robust.py --seeds $(seq 1 20) --tasks psmnist \
     --T 784 --lags 1 2 4 8 16 32 64 128 256 512 \
     --out s2_robust --device cuda
+python s2_loss_curves.py --out results/s2_loss_curves_v3_noclip \
+    --tasks adding ar2 movingavg delaysum psmnist \
+    --seeds $(seq 1 20) --iters 1200 --device cuda
+python s2_loss_curves_plot.py --in-dir results/s2_loss_curves_v3_noclip
+python s2_loss_curves.py --out results/s2_loss_curves_v3 \
+    --tasks adding ar2 movingavg delaysum psmnist \
+    --seeds $(seq 1 20) --iters 1200 --grad-clip 1.0 --device cuda
+python s2_loss_curves_plot.py --in-dir results/s2_loss_curves_v3
 ```
 
 ### Quick verification (fewer seeds)
