@@ -1,42 +1,41 @@
 # macOS
 .DS_Store
 
-# Python
+# Python and test artifacts
 __pycache__/
-*.pyc
-*.pyo
+*.py[cod]
 *.egg-info/
 dist/
 build/
 .pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
 
-# Launchers
+# Keep local launchers private, except the supported campaign launcher.
 *.sh
+!/run_final_experiments.sh
 
-# Results
+# Generated results and local reference material
 results*/
-
-# Latex
 latex/
-
-# Diagnostic / debug scripts
+legacy/
 debug_*.py
 
-# Session handoff
-SESSION_HANDOFF.md
-
-# Editor
+# Editor files
 *.swp
 *.swo
 *~
 .vscode/
 .idea/
 
-
-# Virtual environments
+# Virtual environments and local secrets
 venv/
-.env/
 .venv/
+.env
+.env.*
+!.env.example
 
 # Logs
 *.log

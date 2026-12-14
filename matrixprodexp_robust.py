@@ -1,411 +1,342 @@
 #!/usr/bin/env python3
 """
-matrixprodexp_robust.py — Multi-seed robust wrapper for matrix-product expansion validation.
+matrixprodexp_robust.py -- Multi-seed runner for the Jacobian-product expansion validation.
 
-Runs the matrixprodexp_check.py first- and second-order expansion validation
-across multiple random seeds, aggregates results (mean ± std), and produces
-publication-quality plots with shaded uncertainty bands.
+Runs matrixprodexp_check.run_one for every (gate kind, regime, seed), stores the per-seed
+outputs under <out>/per_seed/seed<k>/, and aggregates across seeds:
 
-Includes outlier detection: seeds whose truncation error at ε=1 falls outside
-1.5×IQR of the distribution are flagged and excluded from aggregation/plotting.
+  * lag profiles (matrix errors, coefficient errors, eta, A, kappa, bound tightness,
+    positivity fractions): median and interquartile range over seeds x sources,
+    plus min/max;
+  * eps sweeps (truncation errors, C2, C3): median and IQR over seeds;
+  * per-step ratios r_j pooled over seeds;
+  * validated horizons (largest tabulated lag with eta < 1, coefficient error <= 0.1 / 0.5)
+    reported per seed and summarized by median and minimum;
+  * agreement with direct differentiation (one-step Jacobians, ordered transport) as the
+    maximum error over seeds, and the reversed-order control as the minimum error over
+    seeds (it must stay large).  Direct differentiation uses torch autograd when torch is
+    installed and central finite differences otherwise (see matrixprodexp_check.py).
+
+No seed is excluded by an outlier filter. Seeds where
+the approximation fails are part of the result, and the min/max columns show them.
+Bound percentiles include values that overflow float64, using their saved logarithms
+and arithmetic (not geometric) interpolation. Norm/bound plots use log coordinates.
 
 Usage:
-  python matrixprodexp_robust.py --num-seeds 20 --device cpu
-  python matrixprodexp_robust.py --seeds 0 1 2 3 4
-  python matrixprodexp_robust.py --plot-only --out matrixprodexp_robust   # re-plot from saved JSON
+  python matrixprodexp_robust.py --num-seeds 20 --out results/matrixprodexp_retention
+  python matrixprodexp_robust.py --seeds 0 1 2 --gates scalar multi --gate-bias -3 0
+  python matrixprodexp_robust.py --plot-only --out results/matrixprodexp_retention
 """
 
-import argparse, os, sys, csv, json
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+
 import numpy as np
 
-# CRITICAL: set float64 BEFORE importing torch or matrixprodexp_check
-# to ensure all tensor creation uses float64 from the start.
-import torch
-torch.set_default_dtype(torch.float64)
-
 import matplotlib
-matplotlib.use('Agg')
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-# ---- Import core functions from original matrixprodexp_check.py ---- #
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from matrixprodexp_check import (
-    BaseCell, GateScalar, GateMulti,
-    make_signal, build_factors,
-    compute_errors, norms_and_ratios,
-    operator_norm,
-)
+import matrixprodexp_check as mpc
+from experiment_runtime import validate_seed_list
+
+LAG_KEYS = ["norm_M", "norm_Phi", "norm_K1", "norm_E2", "rel_matrix_err_order0", "rel_matrix_err_order1",
+            "offdiag_fraction_M", "offdiag_fraction_K1", "A", "log_A", "eta", "bound_K1", "bound_E2", "log_bound_K1", "log_bound_E2",
+            "K1_over_bound", "E2_over_bound", "frac_exact_positive", "frac_hat_positive",
+            "mu_exact_median", "mu_zero_median", "mu_hat_median",
+            "rel_err_order0_vs_retention_median", "rel_err_order1_vs_retention_median",
+            "rel_err_order1_vs_exact_median", "slowest_rel_err_order1_vs_retention",
+            "kappa_median", "kappa_max", "gamma1_over_gamma0_median"]
+HORIZON_KEYS = ["lag_eta_lt_1", "lag_eta_lt_log2", "lag_coef_order0_rel_err_le_0.1",
+                "lag_coef_order1_rel_err_le_0.1", "lag_coef_order0_rel_err_le_0.5",
+                "lag_coef_order1_rel_err_le_0.5", "lag_matrix_order1_rel_err_le_0.1"]
+BOUND_KEYS = ("bound_K1", "bound_E2")
+BOUND_EXTRA_STATS = ("log_median", "log_q25", "log_q75", "log_min", "log_max",
+                     "n", "n_overflow", "n_unavailable")
 
 
-def robust_fit_slope(eps_arr, errs_arr):
-    """
-    Fit log(error) = intercept + slope * log(eps) via least squares.
-    Returns slope. Expects eps_arr and errs_arr as 1D numpy arrays.
-    """
-    valid = (errs_arr > 0) & (eps_arr > 0) & np.isfinite(errs_arr)
-    if valid.sum() < 2:
-        return np.nan
-    log_eps = np.log(eps_arr[valid])
-    log_err = np.log(errs_arr[valid])
-    X = np.column_stack([np.ones_like(log_eps), log_eps])
-    beta, *_ = np.linalg.lstsq(X, log_err, rcond=None)
-    return float(beta[1])
+def _stats(values):
+    v = np.array([x for x in values if x is not None and np.isfinite(x)], dtype=np.float64)
+    if v.size == 0:
+        return {"median": None, "q25": None, "q75": None, "min": None, "max": None, "n": 0}
+    return {"median": float(np.median(v)), "q25": float(np.percentile(v, 25)),
+            "q75": float(np.percentile(v, 75)), "min": float(v.min()), "max": float(v.max()), "n": int(v.size)}
 
 
-def filter_outliers_iqr(values, factor=1.5):
-    """
-    Returns a boolean mask of non-outlier indices using the IQR method.
-    values: 1D array, one per seed.
-    """
-    q1, q3 = np.percentile(values, [25, 75])
-    iqr = q3 - q1
-    lower = q1 - factor * iqr
-    upper = q3 + factor * iqr
-    return (values >= lower) & (values <= upper)
-
-
-def run_single_seed(gate_type, seed, T, H, ni, device_str, eps_list, fit_first):
-    """
-    Run one validation sweep for a single seed.
-    Returns truncation errors, per-step norms, and summary metrics.
-    """
-    # Ensure float64 is active
-    torch.set_default_dtype(torch.float64)
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    device = torch.device(device_str)
-
-    cell = BaseCell(ni, H).to(device)
-    gate = (GateMulti(ni, H) if gate_type == "multi" else GateScalar(ni, H)).to(device)
-    scalar_gate = (gate_type == "scalar")
-
-    # Verify dtype
-    assert cell.Wr.weight.dtype == torch.float64, \
-        f"Expected float64, got {cell.Wr.weight.dtype}"
-
-    u = make_signal(T=T, B=1, ni=ni, seed=seed, device=device)
-    assert u.dtype == torch.float64, f"Signal dtype: {u.dtype}"
-
-    A_list, B_list = build_factors(cell, gate, u, device=device, scalar_gate=scalar_gate)
-
-    # Verify factor dtypes
-    assert A_list[0].dtype == torch.float64, f"A dtype: {A_list[0].dtype}"
-    assert B_list[0].dtype == torch.float64, f"B dtype: {B_list[0].dtype}"
-
-    # Truncation errors (first-order and second-order)
-    errs1, errs2, F0, L1, L2 = compute_errors(A_list, B_list, eps_list)
-
-    # Slope (robust internal computation, from first-order errors)
-    eps_arr = np.array(eps_list)
-    errs1_arr = np.array(errs1)
-    errs2_arr = np.array(errs2)
-    N = min(max(2, fit_first), len(eps_list))
-    slope = robust_fit_slope(eps_arr[:N], errs1_arr[:N])
-
-    # Per-step norms
-    As_norms = [operator_norm(A) for A in A_list]
-    Bs_norms = [operator_norm(B) for B in B_list]
-    ratios = [b / (a + 1e-12) for a, b in zip(As_norms, Bs_norms)]
-
-    # C2 from first-order truncation: ||F(eps) - T1|| / eps^2
-    # C3 from second-order truncation: ||F(eps) - T2|| / eps^3
-    norm_F0 = torch.linalg.norm(F0).item()
-    C2 = errs1_arr / (eps_arr ** 2)
-    C3 = errs2_arr / (eps_arr ** 3)
-
-    return {
-        "errs": errs1_arr,
-        "errs2": errs2_arr,
-        "C2": C2,
-        "C3": C3,
-        "norm_F0": norm_F0,
-        "slope": slope,
-        "As_norms": np.array(As_norms),
-        "Bs_norms": np.array(Bs_norms),
-        "ratios": np.array(ratios),
-        "errs_first3": errs1_arr[:3].tolist(),  # for diagnostics
+def aggregate(prefix, per_seed, lags, outdir, make_plots=True):
+    """per_seed: list of dicts loaded from <prefix>_lag_profile.json (one per seed)."""
+    seeds = [d["summary"]["seed"] for d in per_seed]
+    # ---- lag profiles: pool records over seeds and sources ---- #
+    lag_stats = {}
+    for h in lags:
+        recs = [r for d in per_seed for r in d["records"] if r["h"] == h]
+        if not recs:
+            continue
+        lag_stats[h] = {key: _stats([r.get(key) for r in recs]) for key in LAG_KEYS}
+        for key in BOUND_KEYS:
+            lag_stats[h][key] = mpc.bound_statistics(recs, key)
+        lag_stats[h]["n_windows"] = len(recs)
+    # ---- eps sweeps ---- #
+    eps = np.array(per_seed[0]["eps_sweep"]["eps"])
+    err1 = np.array([d["eps_sweep"]["err1"] for d in per_seed]); err2 = np.array([d["eps_sweep"]["err2"] for d in per_seed])
+    C2 = np.array([d["eps_sweep"]["C2"] for d in per_seed]); C3 = np.array([d["eps_sweep"]["C3"] for d in per_seed])
+    # ---- per-step ratios pooled ---- #
+    ratios_all = np.concatenate([np.array(d["per_step"]["ratio"], dtype=np.float64) for d in per_seed])
+    ratios = ratios_all[np.isfinite(ratios_all)]           # empty when retention vanishes (alpha = 1)
+    n_zero_ret = int(np.sum(~np.isfinite(ratios_all)))
+    # ---- scalar summaries ---- #
+    S = [d["summary"] for d in per_seed]
+    identity_small_eps = [error for d in per_seed
+                          for eps_value, error in zip(d["eps_sweep"]["eps"], d["eps_sweep"]["identity_rel_err"])
+                          if 0 < eps_value <= 0.1 and np.isfinite(error)]
+    agg = {
+        "bound_statistics_method": "linear_percentiles_from_logs",
+        "prefix": prefix, "seeds": seeds, "n_seeds": len(seeds), "lags": list(lags),
+        "kind": S[0]["kind"], "alpha": S[0]["alpha"], "gate_bias": S[0]["gate_bias"],
+        "gate_mean": _stats([s["gate_mean"] for s in S]),
+        "max_abs_err_onestep_jacobian_vs_direct": max(s["max_abs_err_onestep_jacobian_vs_direct"] for s in S),
+        "max_err_ordered_vs_direct": max(s["max_err_ordered_vs_direct"] for s in S if s["max_err_ordered_vs_direct"] is not None),
+        "min_err_reversed_vs_direct": min(s["min_err_reversed_vs_direct"] for s in S if s["min_err_reversed_vs_direct"] is not None),
+        "min_rel_err_reversed_vs_direct": min(s["min_rel_err_reversed_vs_direct"] for s in S if s["min_rel_err_reversed_vs_direct"] is not None),
+        "max_rel_err_ordered_vs_direct": max(s["max_rel_err_ordered_vs_direct"] for s in S if s["max_rel_err_ordered_vs_direct"] is not None),
+        "eps_identity_max_rel_err": max(s["eps_identity_max_rel_err"] for s in S),
+        "eps_identity_max_rel_err_le_0p1": max(identity_small_eps) if identity_small_eps else None,
+        "eps_slope_first_order": _stats([s["eps_slope_first_order"] for s in S]),
+        "eps_slope_second_order": _stats([s["eps_slope_second_order"] for s in S]),
+        "ratio_median": float(np.median(ratios)) if ratios.size else None,
+        "ratio_p90": float(np.percentile(ratios, 90)) if ratios.size else None,
+        "ratio_max": float(ratios.max()) if ratios.size else None,
+        "n_steps_with_zero_retention": n_zero_ret,
+        "bounds_violated_total": int(sum(s["bounds_violated"] for s in S)),
+        "bounds_unavailable_total": int(sum(s.get("bounds_unavailable", 0) for s in S)),
+        "bound_K1_overflow_total": sum(st["bound_K1"]["n_overflow"] for st in lag_stats.values()),
+        "bound_E2_overflow_total": sum(st["bound_E2"]["n_overflow"] for st in lag_stats.values()),
+        "n_windows_total": int(sum(s["n_windows"] for s in S)),
+        "horizons": {k: {"per_seed": [s[k] for s in S], "median": float(np.median([s[k] for s in S])),
+                         "min": int(min(s[k] for s in S)), "max": int(max(s[k] for s in S))} for k in HORIZON_KEYS},
+        "lag_stats": {str(h): v for h, v in lag_stats.items()},
+        "eps": eps.tolist(),
+        "eps_err1_median": np.median(err1, 0).tolist(), "eps_err1_q25": np.percentile(err1, 25, 0).tolist(),
+        "eps_err1_q75": np.percentile(err1, 75, 0).tolist(),
+        "eps_err2_median": np.median(err2, 0).tolist(), "eps_err2_q25": np.percentile(err2, 25, 0).tolist(),
+        "eps_err2_q75": np.percentile(err2, 75, 0).tolist(),
+        "eps_C2_median": np.median(C2, 0).tolist(), "eps_C2_q25": np.percentile(C2, 25, 0).tolist(),
+        "eps_C2_q75": np.percentile(C2, 75, 0).tolist(),
+        "eps_C3_median": np.median(C3, 0).tolist(), "eps_C3_q25": np.percentile(C3, 25, 0).tolist(),
+        "eps_C3_q75": np.percentile(C3, 75, 0).tolist(),
     }
-
-
-def aggregate_and_plot(all_seed_results, seeds, gate_type, eps_list, T, outdir):
-    """
-    Aggregate across seeds (with outlier filtering) and produce robust plots.
-    """
     os.makedirs(outdir, exist_ok=True)
-    n_seeds_total = len(seeds)
-    prefix = gate_type
-    eps_arr = np.array(eps_list)
-
-    # ---- Outlier detection based on error norm at ε=1 ---- #
-    err_at_eps1 = np.array([r["errs"][-1] for r in all_seed_results])
-    keep_mask = filter_outliers_iqr(err_at_eps1, factor=1.5)
-
-    # Also filter seeds with non-finite slopes
-    slopes_all = np.array([r["slope"] for r in all_seed_results])
-    keep_mask = keep_mask & np.isfinite(slopes_all)
-
-    kept_indices = np.where(keep_mask)[0]
-    excluded_indices = np.where(~keep_mask)[0]
-    n_kept = len(kept_indices)
-
-    kept_seeds = [seeds[i] for i in kept_indices]
-    kept_results = [all_seed_results[i] for i in kept_indices]
-
-    if len(excluded_indices) > 0:
-        excluded_seeds = [seeds[i] for i in excluded_indices]
-        print(f"    [FILTER] Excluded {len(excluded_seeds)} outlier seed(s): "
-              f"{excluded_seeds} (err@ε=1: "
-              f"{[f'{err_at_eps1[i]:.2e}' for i in excluded_indices]})")
-    print(f"    [FILTER] Keeping {n_kept}/{n_seeds_total} seeds")
-
-    if n_kept < 2:
-        print(f"    [WARN] Too few seeds after filtering, skipping plots for {gate_type}")
-        return
-
-    # Stack filtered arrays
-    errs_all = np.stack([r["errs"] for r in kept_results])
-    C2_all = np.stack([r["C2"] for r in kept_results])
-    C3_all = np.stack([r["C3"] for r in kept_results])
-    As_all = np.stack([r["As_norms"] for r in kept_results])
-    Bs_all = np.stack([r["Bs_norms"] for r in kept_results])
-    Rs_all = np.stack([r["ratios"] for r in kept_results])
-    slopes = np.array([r["slope"] for r in kept_results])
-
-    # --- Truncation error vs eps (median + IQR) --- #
-    med_err = np.median(errs_all, axis=0)
-    q25_err = np.percentile(errs_all, 25, axis=0)
-    q75_err = np.percentile(errs_all, 75, axis=0)
-
-    plt.figure()
-    plt.loglog(eps_arr, med_err, marker='o', lw=2, color='C0',
-               label='median')
-    plt.fill_between(eps_arr, q25_err, q75_err,
-                     alpha=0.25, color='C0', label='IQR (25–75%)')
-    plt.xlabel(r'$\varepsilon$')
-    plt.ylabel(r'$E_{\mathrm{trunc}}(\varepsilon)$')
-    plt.title(f'Truncation error vs $\\varepsilon$ ({gate_type} gate)')
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(os.path.join(outdir, f"{prefix}_robust_error_vs_eps.png"), dpi=300)
-    plt.close()
-
-    # --- Combined C2/C3 remainder panel (median + IQR) --- #
-    med_C2 = np.median(C2_all, axis=0)
-    q25_C2 = np.percentile(C2_all, 25, axis=0)
-    q75_C2 = np.percentile(C2_all, 75, axis=0)
-    med_C3 = np.median(C3_all, axis=0)
-    q25_C3 = np.percentile(C3_all, 25, axis=0)
-    q75_C3 = np.percentile(C3_all, 75, axis=0)
-
-    plt.figure()
-    plt.loglog(eps_arr, med_C2, marker='o', lw=2, color='C0',
-               label=r'$C_2(\varepsilon)$ median')
-    plt.fill_between(eps_arr, q25_C2, q75_C2, alpha=0.18, color='C0')
-    plt.loglog(eps_arr, med_C3, marker='s', lw=2, linestyle='--', color='C1',
-               label=r'$C_3(\varepsilon)$ median')
-    plt.fill_between(eps_arr, q25_C3, q75_C3, alpha=0.12, color='C1')
-    plt.xlabel(r'$\varepsilon$')
-    plt.ylabel('rescaled remainder')
-    plt.title(f'Rescaled remainders $C_2(\\varepsilon)$ and $C_3(\\varepsilon)$ ({gate_type} gate)')
-    plt.legend()
-    plt.tight_layout()
-    plt.savefig(os.path.join(outdir, f"{prefix}_robust_C2_C3_vs_eps.png"), dpi=300)
-    plt.close()
-
-    # --- Per-step norms timeseries (mean ± std bands) --- #
-    t_steps = np.arange(As_all.shape[1])
-    mean_As = As_all.mean(axis=0)
-    std_As = As_all.std(axis=0)
-    mean_Bs = Bs_all.mean(axis=0)
-    std_Bs = Bs_all.std(axis=0)
-    mean_Rs = Rs_all.mean(axis=0)
-    std_Rs = Rs_all.std(axis=0)
-
-    fig, ax1 = plt.subplots(figsize=(8, 5))
-    ax1.plot(t_steps, mean_As, lw=2, color='C0',
-             label=r'$\|A_j\|_2$')
-    ax1.fill_between(t_steps, mean_As - std_As, mean_As + std_As,
-                     alpha=0.2, color='C0')
-    ax1.plot(t_steps, mean_Bs, lw=2, color='C1',
-             label=r'$\|B_j\|_2$')
-    ax1.fill_between(t_steps, mean_Bs - std_Bs, mean_Bs + std_Bs,
-                     alpha=0.2, color='C1')
-    ax1.set_xlabel('time step $j$')
-    ax1.set_ylabel(r'$\ell_2$ norm')
-    ax2 = ax1.twinx()
-    ax2.plot(t_steps, mean_Rs, lw=1.5, linestyle=':', color='C2',
-             label=r'$r_j$', alpha=0.8)
-    ax2.fill_between(t_steps, mean_Rs - std_Rs, mean_Rs + std_Rs,
-                     alpha=0.15, color='C2')
-    ax2.set_ylabel(r'$r_j$')
-    lines1, labels1 = ax1.get_legend_handles_labels()
-    lines2, labels2 = ax2.get_legend_handles_labels()
-    fig.legend(lines1 + lines2, labels1 + labels2, loc='upper right',
-               fontsize=8, bbox_to_anchor=(0.98, 0.98))
-    fig.suptitle(f'Per-step $\\ell_2$ norms ({gate_type} gate)')
-    fig.tight_layout()
-    fig.savefig(os.path.join(outdir, f"{prefix}_robust_norms_timeseries.png"), dpi=300)
-    plt.close(fig)
-
-    # --- Ratio histogram (overlaid from kept seeds) --- #
-    plt.figure()
-    for i, (seed, r) in enumerate(zip(kept_seeds, kept_results)):
-        plt.hist(r["ratios"], bins=30, alpha=max(0.15, 0.5 / n_kept * 5),
-                 label=f'seed={seed}' if n_kept <= 10 else None)
-    plt.xlabel(r'$r_j$')
-    plt.ylabel('count')
-    plt.title(f'Distribution of $r_j$ ({gate_type} gate)')
-    if n_kept <= 10:
-        plt.legend(fontsize=7)
-    plt.tight_layout()
-    plt.savefig(os.path.join(outdir, f"{prefix}_robust_ratio_hist.png"), dpi=300)
-    plt.close()
-
-    # --- Summary CSV --- #
+    with open(os.path.join(outdir, f"{prefix}_robust_data.json"), "w") as f:
+        json.dump({"aggregate": agg, "per_seed_summaries": S}, f, indent=1)
+    # summary CSV: one row per lag
     with open(os.path.join(outdir, f"{prefix}_robust_summary.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["metric", "mean", "std", "median", "n_kept", "n_total",
-                     "excluded_seeds"])
-        excluded_str = ";".join(str(seeds[i]) for i in excluded_indices)
-        w.writerow(["small_eps_slope",
-                     f"{slopes.mean():.4f}", f"{slopes.std():.4f}",
-                     f"{np.median(slopes):.4f}",
-                     n_kept, n_seeds_total, excluded_str])
-        per_seed_medians = np.array([np.median(r['ratios']) for r in kept_results])
-        w.writerow(["ratio_median",
-                     f"{per_seed_medians.mean():.6e}",
-                     f"{per_seed_medians.std():.6e}",
-                     f"{np.median(per_seed_medians):.6e}",
-                     n_kept, n_seeds_total, excluded_str])
+        w.writerow(["metric", "value"])
+        for k in ("n_seeds", "gate_mean", "max_abs_err_onestep_jacobian_vs_direct", "max_err_ordered_vs_direct",
+                  "max_rel_err_ordered_vs_direct", "min_err_reversed_vs_direct", "min_rel_err_reversed_vs_direct",
+                  "eps_identity_max_rel_err", "eps_identity_max_rel_err_le_0p1", "eps_slope_first_order",
+                  "eps_slope_second_order", "ratio_median", "ratio_p90", "ratio_max", "n_steps_with_zero_retention",
+                  "bounds_violated_total", "bounds_unavailable_total", "bound_K1_overflow_total",
+                  "bound_E2_overflow_total", "n_windows_total"):
+            v = agg[k]
+            w.writerow([k, v["median"] if isinstance(v, dict) else v])
+        for k, v in agg["horizons"].items():
+            w.writerow([k + "_median_over_seeds", v["median"]]); w.writerow([k + "_min_over_seeds", v["min"]])
+        w.writerow([])
+        cols = ["h", "n_windows"] + [f"{key}_{st}" for key in LAG_KEYS for st in ("median", "q25", "q75", "min", "max")]
+        cols += [f"{key}_{st}" for key in BOUND_KEYS for st in BOUND_EXTRA_STATS]
+        w.writerow(cols)
+        for h, st in lag_stats.items():
+            w.writerow([h, st["n_windows"]] + [st[key][s] for key in LAG_KEYS for s in ("median", "q25", "q75", "min", "max")] +
+                       [st[key][s] for key in BOUND_KEYS for s in BOUND_EXTRA_STATS])
+    if agg["bound_K1_overflow_total"] or agg["bound_E2_overflow_total"]:
+        print(f"[{prefix}] bounds above float64 range retained in statistics/plots: "
+              f"K1={agg['bound_K1_overflow_total']}, E2={agg['bound_E2_overflow_total']} (not unavailable checks)")
+    if make_plots:
+        plots(prefix, agg, lag_stats, ratios, outdir)
+    return agg
 
-    # --- Save JSON with full per-seed data (for --plot-only reload) --- #
-    json_data = {
-        "gate_type": gate_type,
-        "seeds": seeds,
-        "eps_list": eps_list,
-        "T": T,
-        "n_kept": int(n_kept),
-        "n_total": n_seeds_total,
-        "kept_indices": kept_indices.tolist(),
-        "excluded_indices": excluded_indices.tolist(),
-        "per_seed": []
-    }
-    for r in all_seed_results:
-        json_data["per_seed"].append({
-            "errs": r["errs"].tolist(),
-            "errs2": r["errs2"].tolist(),
-            "C2": r["C2"].tolist(),
-            "C3": r["C3"].tolist(),
-            "norm_F0": float(r["norm_F0"]),
-            "slope": float(r["slope"]) if np.isfinite(r["slope"]) else None,
-            "As_norms": r["As_norms"].tolist(),
-            "Bs_norms": r["Bs_norms"].tolist(),
-            "ratios": r["ratios"].tolist(),
-        })
-    with open(os.path.join(outdir, f"{prefix}_robust_data.json"), "w") as f:
-        json.dump(json_data, f, indent=2)
 
-    print(f"  [{gate_type.upper()}] {n_kept}/{n_seeds_total} seeds: "
-          f"slope={slopes.mean():.2f}±{slopes.std():.2f} "
-          f"(median={np.median(slopes):.2f}, expect ≈2)")
+def _band(ax, h, st, key, label, style="-", color=None, log=True, log_coordinates=False):
+    def get(hh, q):
+        if log_coordinates:
+            return mpc.statistic_log10(st[hh][key], q)
+        v = st[hh][key][q]
+        return np.nan if (v is None or not np.isfinite(v)) else v
+    med = np.array([get(hh, "median") for hh in h]); lo = np.array([get(hh, "q25") for hh in h]); hi = np.array([get(hh, "q75") for hh in h])
+    line = ax.plot(h, med, style, marker="o", ms=3, label=label, color=color)[0]
+    ax.fill_between(h, lo, hi, alpha=0.18, color=line.get_color())
+    if log_coordinates:
+        mpc.format_log10_y(ax)
+    elif log:
+        mpc.set_log_y(ax)
+
+
+def plots(prefix, agg, lag_stats, ratios, outdir):
+    h = sorted(lag_stats.keys())
+    # lag errors + bounds
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
+    ax = axes[0]
+    _band(ax, h, lag_stats, "norm_M", r"$\|M_{t,k}\|_2$", log_coordinates=True)
+    _band(ax, h, lag_stats, "norm_Phi", r"$\|\Phi_{t,k}\|_2$", "--", log_coordinates=True)
+    _band(ax, h, lag_stats, "norm_K1", r"$\|K^{(1)}_{t,k}\|_2$", "-.", log_coordinates=True)
+    _band(ax, h, lag_stats, "norm_E2", r"$\|E^{(\geq 2)}_{t,k}\|_2$", ":", log_coordinates=True)
+    _band(ax, h, lag_stats, "bound_K1", r"bound $A\eta$", "-", color="gray", log_coordinates=True)
+    _band(ax, h, lag_stats, "bound_E2", r"bound $A(e^\eta-1-\eta)$", "-", color="black", log_coordinates=True)
+    ax.set_xlabel("lag $h$"); ax.set_ylabel("spectral norm (median, IQR over seeds and sources)")
+    ax.set_title("Transport, expansion terms and bounds"); ax.legend(fontsize=7)
+    ax = axes[1]
+    _band(ax, h, lag_stats, "rel_matrix_err_order0", r"$\|M-\Phi\|/\|M\|$")
+    _band(ax, h, lag_stats, "rel_matrix_err_order1", r"$\|E^{(\geq 2)}\|/\|M\|$")
+    _band(ax, h, lag_stats, "rel_err_order0_vs_retention_median", r"$|\mu^*-\mu\gamma^{(0)}|/\mu\gamma^{(0)}$", "--")
+    _band(ax, h, lag_stats, "rel_err_order1_vs_retention_median", r"$|\mu^*-\hat{\mu}^*|/\mu\gamma^{(0)}$", "--")
+    _band(ax, h, lag_stats, "offdiag_fraction_M", r"off-diagonal fraction of $M$", ":")
+    ax.axhline(1.0, color="gray", lw=0.8); ax.set_xlabel("lag $h$"); ax.set_ylabel("relative error")
+    ax.set_title("Zeroth- and first-order errors"); ax.legend(fontsize=7)
+    fig.suptitle(f"{prefix} ({agg['n_seeds']} seeds)"); fig.tight_layout()
+    fig.savefig(os.path.join(outdir, f"{prefix}_robust_lag_errors.png"), dpi=200); plt.close(fig)
+    # eta / kappa
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    _band(ax, h, lag_stats, "eta", r"$\eta_{t,k}$"); _band(ax, h, lag_stats, "A", r"$A_{t,k}$")
+    _band(ax, h, lag_stats, "kappa_median", r"$\kappa^{(i)}$ median", "--"); _band(ax, h, lag_stats, "kappa_max", r"$\kappa^{(i)}$ max", "--")
+    ax.axhline(1.0, color="gray", lw=0.8); ax.axhline(math.log(2), color="gray", lw=0.8, ls=":")
+    ax.set_xlabel("lag $h$"); ax.set_title(f"Regime quantities: {prefix}"); ax.legend(fontsize=8)
+    fig.tight_layout(); fig.savefig(os.path.join(outdir, f"{prefix}_robust_eta_kappa.png"), dpi=200); plt.close(fig)
+    # diagonal coefficients
+    fig, ax = plt.subplots(figsize=(6, 4.2))
+    _band(ax, h, lag_stats, "mu_exact_median", r"$\mu^{*(i)}$ (exact)", "-", log=False)
+    _band(ax, h, lag_stats, "mu_zero_median", r"$\mu\gamma^{(0,i)}$", "--", log=False)
+    _band(ax, h, lag_stats, "mu_hat_median", r"$\hat{\mu}^{*(i)}$", "-.", log=False)
+    ax.set_yscale("symlog", linthresh=1e-6); ax.set_xlabel("lag $h$"); ax.set_ylabel("median over neurons")
+    ax.set_title(f"Diagonal coefficients: {prefix}"); ax.legend(fontsize=8)
+    fig.tight_layout(); fig.savefig(os.path.join(outdir, f"{prefix}_robust_diag_coeff.png"), dpi=200); plt.close(fig)
+    # eps sweep
+    eps = np.array(agg["eps"])
+    plt.figure(figsize=(5.2, 4))
+    plt.loglog(eps, agg["eps_err1_median"], marker="o", color="C0", label=r"$\|F-T_1\|_2$ median")
+    plt.fill_between(eps, agg["eps_err1_q25"], agg["eps_err1_q75"], alpha=0.2, color="C0")
+    plt.loglog(eps, agg["eps_err2_median"], marker="s", color="C1", label=r"$\|F-T_2\|_2$ median")
+    plt.fill_between(eps, agg["eps_err2_q25"], agg["eps_err2_q75"], alpha=0.2, color="C1")
+    mpc.set_log_y(plt.gca())
+    plt.xlabel(r"$\varepsilon$"); plt.ylabel("truncation error"); plt.title(f"Truncation error vs $\\varepsilon$: {prefix}")
+    plt.legend(); plt.tight_layout(); plt.savefig(os.path.join(outdir, f"{prefix}_robust_error_vs_eps.png"), dpi=200); plt.close()
+    plt.figure(figsize=(5.2, 4))
+    plt.loglog(eps, agg["eps_C2_median"], marker="o", color="C0", label=r"$C_2(\varepsilon)$ median")
+    plt.fill_between(eps, agg["eps_C2_q25"], agg["eps_C2_q75"], alpha=0.18, color="C0")
+    plt.loglog(eps, agg["eps_C3_median"], marker="s", ls="--", color="C1", label=r"$C_3(\varepsilon)$ median")
+    plt.fill_between(eps, agg["eps_C3_q25"], agg["eps_C3_q75"], alpha=0.12, color="C1")
+    mpc.set_log_y(plt.gca())
+    plt.xlabel(r"$\varepsilon$"); plt.ylabel("rescaled remainder"); plt.title(f"Rescaled remainders: {prefix}")
+    plt.legend(); plt.tight_layout(); plt.savefig(os.path.join(outdir, f"{prefix}_robust_C2_C3_vs_eps.png"), dpi=200); plt.close()
+    # ratio histogram
+    plt.figure(figsize=(5, 3.8)); plt.hist(ratios, bins=40)
+    plt.xlabel(r"$r_j=\|R_j\|_2/\|T_j\|_2$"); plt.ylabel("count (all seeds)")
+    plt.title(f"Per-step ratios: {prefix}"); plt.tight_layout()
+    plt.savefig(os.path.join(outdir, f"{prefix}_robust_ratio_hist.png"), dpi=200); plt.close()
+
+
+def write_regime_summary(aggs, outdir):
+    path = os.path.join(outdir, "regime_summary.csv")
+    cols = ["prefix", "kind", "alpha", "gate_bias", "n_seeds", "gate_mean", "ratio_median", "ratio_p90",
+            "max_err_onestep_jac", "max_rel_err_ordered", "min_rel_err_reversed_control", "eps_slope1", "eps_slope2",
+            "bounds_violated", "bounds_unavailable", "bound_E2_overflow", "n_windows",
+            "eps_identity_max_rel_err", "eps_identity_max_rel_err_le_0p1"] + [f"{k}_{s}" for k in HORIZON_KEYS for s in ("median", "min")]
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f); w.writerow(cols)
+        for a in aggs:
+            w.writerow([a["prefix"], a["kind"], a["alpha"], a["gate_bias"], a["n_seeds"], a["gate_mean"]["median"],
+                        a["ratio_median"], a["ratio_p90"], a["max_abs_err_onestep_jacobian_vs_direct"],
+                        a["max_rel_err_ordered_vs_direct"], a["min_rel_err_reversed_vs_direct"],
+                        a["eps_slope_first_order"]["median"], a["eps_slope_second_order"]["median"],
+                        a["bounds_violated_total"], a["bounds_unavailable_total"], a["bound_E2_overflow_total"], a["n_windows_total"],
+                        a["eps_identity_max_rel_err"], a["eps_identity_max_rel_err_le_0p1"]] +
+                       [a["horizons"][k][s] for k in HORIZON_KEYS for s in ("median", "min")])
+    print(f"\n=== Product-expansion accuracy summary ({len(aggs)} configurations) -> {path} ===")
+    print(f"{'prefix':16s} {'g_mean':>7s} {'r_med':>7s} {'jac':>8s} {'ord':>8s} {'rev':>8s} {'s1':>5s} {'s2':>5s} "
+          f"{'eta<1':>6s} {'c0<.1':>6s} {'c1<.1':>6s} {'c0<.5':>6s} {'c1<.5':>6s} {'viol':>5s} {'n/a':>5s}")
+
+    def fmt(v, spec):
+        return format(v, spec) if (v is not None and np.isfinite(v)) else " " * (int(spec.split(".")[0].lstrip("0")) - 3) + "nan"
+
+    for a in aggs:
+        H = a["horizons"]
+        print(f"{a['prefix']:16s} {fmt(a['gate_mean']['median'], '7.3f')} {fmt(a['ratio_median'], '7.3f')} "
+              f"{fmt(a['max_abs_err_onestep_jacobian_vs_direct'], '8.1e')} {fmt(a['max_rel_err_ordered_vs_direct'], '8.1e')} "
+              f"{fmt(a['min_rel_err_reversed_vs_direct'], '8.1e')} {fmt(a['eps_slope_first_order']['median'], '5.2f')} "
+              f"{fmt(a['eps_slope_second_order']['median'], '5.2f')} "
+              f"{H['lag_eta_lt_1']['median']:6.0f} {H['lag_coef_order0_rel_err_le_0.1']['median']:6.0f} "
+              f"{H['lag_coef_order1_rel_err_le_0.1']['median']:6.0f} {H['lag_coef_order0_rel_err_le_0.5']['median']:6.0f} "
+              f"{H['lag_coef_order1_rel_err_le_0.5']['median']:6.0f} {a['bounds_violated_total']:5d} {a['bounds_unavailable_total']:5d}")
+    print("columns: median gate value; median per-step ratio r_j; max one-step Jacobian error vs direct differentiation; "
+          "max relative error of the ordered product vs direct sensitivity; MIN relative error of the reversed product over "
+          "lags >= 2 (control: must stay large); eps slopes (expect 2, 3); "
+          "largest tabulated lag (median over seeds) with eta<1 and with median coefficient error <=0.1/0.5 relative to "
+          "retention at zeroth (c0) and first (c1) order; bound violations and unavailable bound checks (undefined ratios, "
+          "e.g. zero retention). The horizon columns summarize MEDIAN coefficient errors over neurons, sources and seeds; "
+          "they are not uniform guarantees. CSV min/max coefficient errors are extrema of neuron medians; "
+          "*_min_over_seeds rows give the smallest median-based horizons. Per-seed lag-profile JSON records "
+          "contain the neuron-wise error maxima.")
 
 
 def main():
-    ap = argparse.ArgumentParser(
-        description="Multi-seed robust runner for matrix-product expansion validation")
-    ap.add_argument('--num-seeds', type=int, default=20)
-    ap.add_argument('--seeds', type=int, nargs='+', default=None)
-    ap.add_argument('--T', type=int, default=100)
-    ap.add_argument('--hidden', type=int, default=64)
-    ap.add_argument('--input-dim', type=int, default=3)
-    ap.add_argument('--device', type=str, default='cpu')
-    ap.add_argument('--eps', type=str,
-                    default='1e-5,3e-5,1e-4,3e-4,1e-3,3e-3,1e-2,3e-2,1e-1,3e-1,1')
-    ap.add_argument('--fit-first', type=int, default=5)
-    ap.add_argument('--out', type=str, default='matrixprodexp_robust')
-    ap.add_argument('--plot-only', action='store_true',
-                    help='Skip simulations; reload saved JSON data and re-plot only')
+    ap = argparse.ArgumentParser(description="Multi-seed validation of the Jacobian-product expansion and its first-order approximation")
+    mpc.add_common_args(ap)
+    ap.add_argument("--num-seeds", type=int, default=20)
+    ap.add_argument("--seeds", type=int, nargs="+", default=None)
+    ap.add_argument("--out", type=str, default="results/matrixprodexp_retention")
+    ap.add_argument("--plot-only", action="store_true", help="reload per-seed JSON files and re-aggregate/plot")
+    ap.add_argument("--per-seed-plots", action="store_true", help="also write per-seed figures")
     args = ap.parse_args()
 
-    seeds = args.seeds if args.seeds else list(range(0, args.num_seeds))
-    eps_list = [float(x) for x in args.eps.split(",") if x.strip()]
-
-    print(f"=== Matrix-Product Expansion Robust Runner {'(plot-only)' if args.plot_only else ''} ===")
-    print(f"Seeds: {seeds}")
-    print(f"Torch default dtype: {torch.get_default_dtype()}")
-    print()
-
+    try:
+        seeds = validate_seed_list(args.seeds if args.seeds is not None else range(args.num_seeds))
+    except ValueError as exc:
+        ap.error(str(exc))
+    lags = mpc.parse_list(args.lags, int); sources = mpc.parse_list(args.sources, int)
+    eps_list = mpc.parse_list(args.eps); tlags = mpc.parse_list(args.transport_lags, int)
+    wr = args.wr_spectral_norm if args.wr_spectral_norm > 0 else None
+    method = mpc.method_from_args(args)
+    configs = mpc.configs_from_args(args)
+    if args.plot_only:
+        missing = [os.path.join(args.out, "per_seed", f"seed{seed}",
+                                f"{mpc.regime_prefix(kind, alpha, bias)}_lag_profile.json")
+                   for kind, alpha, bias in configs for seed in seeds
+                   if not os.path.isfile(os.path.join(args.out, "per_seed", f"seed{seed}",
+                                                      f"{mpc.regime_prefix(kind, alpha, bias)}_lag_profile.json"))]
+        if missing:
+            ap.error(f"missing {len(missing)} requested per-seed files; first: {missing[0]}")
     os.makedirs(args.out, exist_ok=True)
 
-    for gate_type in ["scalar", "multi"]:
-        if args.plot_only:
-            # --- Load saved JSON data and re-plot --- #
-            json_path = os.path.join(args.out, f"{gate_type}_robust_data.json")
-            if not os.path.exists(json_path):
-                print(f"[MProd] {json_path} not found, skipping {gate_type}")
-                continue
-            print(f"[MProd] Loading {gate_type} data from {json_path}...")
-            with open(json_path) as f:
-                saved = json.load(f)
-            seeds_loaded = saved["seeds"]
-            eps_loaded = saved["eps_list"]
-            T_loaded = saved["T"]
-            all_seed_results = []
-            eps_arr_loaded = np.array(eps_loaded)
-            for sd in saved["per_seed"]:
-                errs = np.array(sd["errs"])
-                errs2 = np.array(sd["errs2"]) if "errs2" in sd else errs  # backward compat
-                C2 = np.array(sd["C2"])
-                norm_F0 = float(sd.get("norm_F0", 1.0))
-                if "C3" in sd:
-                    C3 = np.array(sd["C3"])
-                else:
-                    C3 = errs2 / (eps_arr_loaded ** 3)
-                all_seed_results.append({
-                    "errs": errs,
-                    "errs2": errs2,
-                    "C2": C2,
-                    "C3": C3,
-                    "norm_F0": norm_F0,
-                    "slope": float(sd["slope"]) if sd["slope"] is not None else np.nan,
-                    "As_norms": np.array(sd["As_norms"]),
-                    "Bs_norms": np.array(sd["Bs_norms"]),
-                    "ratios": np.array(sd["ratios"]),
-                })
-            aggregate_and_plot(
-                all_seed_results, seeds_loaded, gate_type,
-                eps_loaded, T_loaded, args.out
-            )
-        else:
-            # --- Full simulation --- #
-            print(f"[MProd] Running {gate_type} gate across {len(seeds)} seeds...")
-            all_seed_results = []
-            for seed in seeds:
-                print(f"  seed={seed}...", end=" ", flush=True)
-                res = run_single_seed(
-                    gate_type=gate_type, seed=seed,
-                    T=args.T, H=args.hidden, ni=args.input_dim,
-                    device_str=args.device, eps_list=eps_list,
-                    fit_first=args.fit_first
-                )
-                all_seed_results.append(res)
-                e3 = res["errs_first3"]
-                print(f"done (slope={res['slope']:.3f}, "
-                      f"err@ε=[1e-5,3e-5,1e-4]=[{e3[0]:.2e},{e3[1]:.2e},{e3[2]:.2e}])")
-
-            # Cross-check: compute slope from median errors
-            med_errs = np.median(np.stack([r["errs"] for r in all_seed_results]), axis=0)
-            eps_arr = np.array(eps_list)
-            N = min(max(2, args.fit_first), len(eps_list))
-            global_slope = robust_fit_slope(eps_arr[:N], med_errs[:N])
-            print(f"  [DIAGNOSTIC] Slope from median errors (first {N} eps): {global_slope:.3f}")
-
-            aggregate_and_plot(
-                all_seed_results, seeds, gate_type,
-                eps_list, args.T, args.out
-            )
-
-    print("\n=== Matrix-Product Expansion Robust Runner Complete ===")
+    print("=== Jacobian-product expansion: robust multi-seed validation" + (" (plot-only)" if args.plot_only else "") + " ===")
+    print(f"seeds: {seeds}\nlags: {lags}\nsources: {sources}\ndirect differentiation: {method}")
+    aggs = []
+    for kind, alpha, b in configs:
+        prefix = mpc.regime_prefix(kind, alpha, b)
+        per_seed = []
+        for seed in seeds:
+            sdir = os.path.join(args.out, "per_seed", f"seed{seed}")
+            path = os.path.join(sdir, f"{prefix}_lag_profile.json")
+            if not args.plot_only:
+                print(f"[{prefix}] seed {seed} ...", end=" ", flush=True)
+                s = mpc.run_one(kind, args.T, args.hidden, args.input_dim, seed, args.mu, alpha, b, wr,
+                                args.init_std, args.signal, lags, sources, eps_list, args.fit_first, tlags,
+                                sdir, make_plots=args.per_seed_plots, verbose=False, method=method)
+                print(f"jac {s['max_abs_err_onestep_jacobian_vs_direct']:.1e}, ordered {s['max_err_ordered_vs_direct']:.1e}, "
+                      f"reversed {s['min_err_reversed_vs_direct']:.1e}, slopes {s['eps_slope_first_order']:.2f}/{s['eps_slope_second_order']:.2f}, "
+                      f"eta<1 up to h={s['lag_eta_lt_1']}, coef1<=0.1 up to h={s['lag_coef_order1_rel_err_le_0.1']}")
+            with open(path) as f:
+                per_seed.append(json.load(f))
+        aggs.append(aggregate(prefix, per_seed, [h for h in lags if h <= args.T], args.out))
+    if aggs:
+        write_regime_summary(aggs, args.out)
+    print("\n=== done ===")
 
 
 if __name__ == "__main__":
